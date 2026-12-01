@@ -553,6 +553,67 @@ def _remedy_contract_conflict(
     )
 
 
+def _suppress_echo_candidates(
+    items: list[MemoryItem], params: RetrievalParams, principal: Any
+) -> list[MemoryItem]:
+    """Apply the same session/window contract after either recall path's remedy gate."""
+    session_id = getattr(principal, "session_id", None)
+    if not params.echo_suppress_enabled or not session_id:
+        return items
+    cutoff = utcnow() - timedelta(seconds=params.echo_suppress_window)
+    filtered = []
+    for item in items:
+        created_at = item.created_at
+        if item.session_id == session_id and created_at is not None:
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=UTC)
+            if created_at >= cutoff:
+                continue
+        filtered.append(item)
+    return filtered
+
+
+def _remedy_search(
+    query: str,
+    top_k: int,
+    *,
+    domain: str | None,
+    session: Any,
+    params: RetrievalParams,
+    principal: Any,
+) -> list[dict]:
+    """Keep all remedy exits subject to the same authoritative echo predicate."""
+    from lantai.cognition.shiyi import ShiyiEngine
+
+    results = ShiyiEngine(session=session, principal=principal).remedy_search_pipeline(
+        query=query,
+        domain=domain or "all",
+        allow_domain_relax=True,
+        limit=top_k,
+    )
+    if (
+        not results
+        or not params.echo_suppress_enabled
+        or not getattr(principal, "session_id", None)
+    ):
+        return results
+
+    # Remedy projections omit session_id. Read original rows in the caller's
+    # transaction rather than treating the missing projection field as a bypass.
+    ids = [result["memory"]["id"] for result in results]
+
+    def _items(s):
+        return s.exec(select(MemoryItem).where(MemoryItem.id.in_(ids))).all()
+
+    if session is not None:
+        items = _items(session)
+    else:
+        with db.get_session() as s:
+            items = _items(s)
+    allowed = {item.id for item in _suppress_echo_candidates(items, params, principal)}
+    return [result for result in results if result["memory"]["id"] in allowed]
+
+
 def _hybrid_search_impl(
     query: str,
     top_k: int = 5,
@@ -835,14 +896,13 @@ def _hybrid_search_impl(
             )
         ):
             try:
-                from lantai.cognition.shiyi import ShiyiEngine
-
-                shiyi_eng = ShiyiEngine(session=session, principal=principal)
-                remedy_results = shiyi_eng.remedy_search_pipeline(
-                    query=query,
-                    domain=domain or "all",
-                    allow_domain_relax=True,
-                    limit=top_k,
+                remedy_results = _remedy_search(
+                    query,
+                    top_k,
+                    domain=domain,
+                    session=session,
+                    params=p,
+                    principal=principal,
                 )
                 remedy_results = _filter_remedy_federation(remedy_results, principal, session)
                 if remedy_results:
@@ -872,17 +932,6 @@ def _hybrid_search_impl(
     vector_ranks = {r["id"]: idx for idx, r in enumerate(vector_results)}
     bm25_ranks = {r[0]: idx for idx, r in enumerate(fts_bm25_results)}
 
-    # 回声抑制（v022 吸收 M2，ADR-0046 时间窗语义；默认关）：仅抑制本会话
-    # 窗口期内新写入的回声，窗口外同会话记忆照常召回（票 18 摘除 FTS/LIKE
-    # 的 session 收窄后跨会话行同样进入关键词通道——回声抑制按行属性 +
-    # 时间窗工作，与召回通道的 scope 无关，不受影响）。
-    # 开关与出身都显式——空 session 不过滤（上游纪律）。
-    echo_session = None
-    echo_cutoff = None
-    if p.echo_suppress_enabled and principal is not None and getattr(principal, "session_id", None):
-        echo_session = principal.session_id
-        echo_cutoff = utcnow() - timedelta(seconds=p.echo_suppress_window)
-
     # 错误签名通道（v022 吸收 M6）：查询里的报错签名抽出一次，打分时
     # 正文精确命中同一签名的候选加有界 bonus；识别不到则整条规则不参与。
     query_signatures = extract_error_signatures(query) if p.errsig_bonus > 0 else ()
@@ -894,6 +943,9 @@ def _hybrid_search_impl(
     )
 
     items, target_layer = filter_and_resolve_layer(items, query, p)
+    # Keep echo suppression after the remedy gate: suppressed writes must not
+    # trigger a second recall path that can return the same fresh session data.
+    items = _suppress_echo_candidates(items, p, principal)
 
     # episode credit 影子加权（票据 D，ADR-0056；默认关）：命中记忆的累计
     # 轨迹信用作乘性加权信号。关闭时此处短路，episode 表一次都不碰
@@ -909,19 +961,11 @@ def _hybrid_search_impl(
     rrf_k = 60
 
     for m in items:
-        if echo_session and getattr(m, "session_id", None) == echo_session:
-            created = getattr(m, "created_at", None)
-            if created is not None:
-                if created.tzinfo is None:
-                    created = created.replace(tzinfo=UTC)
-                if created >= echo_cutoff:
-                    continue  # 窗口内本会话新写入 → 回声；窗口外照常召回
-
         from lantai.memory.policies import get_cognitive_policy
 
         policy = get_cognitive_policy(getattr(m, "role", "observation"))
         lane_boost = policy.base_boost
-        decay_class_name = policy.decay_class
+        decay_class_name = getattr(m, "decay_class", None) or policy.decay_class
         lane = getattr(m, "lane", "general") or "general"
         persona_boost = 1.05 if lane in ("preference", "rule") else 1.0
         fts_hit = 1.0 if m.id in fts_hits else 0.0
@@ -1018,7 +1062,9 @@ def _hybrid_search_impl(
                     reranked_scored.append((r["score"], candidates[idx][1]))
                 elif r.get("document") in doc_to_m:
                     reranked_scored.append((r["score"], doc_to_m[r["document"]]))
-            reranked_scored = _apply_supersedes_order(reranked_scored, breakdowns, params=p)
+            reranked_scored = _apply_supersedes_order(
+                reranked_scored, breakdowns, params=p, session=session
+            )
             results = []
             for s, m in reranked_scored:
                 item = {
@@ -1031,7 +1077,14 @@ def _hybrid_search_impl(
                 if explain:
                     item["explain"] = breakdowns.get(m.id)
                 results.append(item)
-            _attach_wanbi_facts(results, query, session=session, principal=principal, as_of=as_of)
+            _attach_wanbi_facts(
+                results,
+                query,
+                session=session,
+                principal=principal,
+                as_of=as_of,
+                allowed_lanes=lanes,
+            )
             if trace:
                 t4 = time.perf_counter()
                 rr_scores = [r["score"] for r in reranked]
@@ -1059,7 +1112,9 @@ def _hybrid_search_impl(
         if explain:
             item["explain"] = breakdowns.get(m.id)
         results.append(item)
-    _attach_wanbi_facts(results, query, session=session, principal=principal, as_of=as_of)
+    _attach_wanbi_facts(
+        results, query, session=session, principal=principal, as_of=as_of, allowed_lanes=lanes
+    )
     if trace:
         t4 = time.perf_counter()
         final_scores = [s for s, _ in candidates[:top_k]]
@@ -1078,7 +1133,7 @@ def _hybrid_search_impl(
 
 
 def _attach_wanbi_facts(
-    results: list, query: str, session=None, principal=None, as_of=None
+    results: list, query: str, session=None, principal=None, as_of=None, allowed_lanes=None
 ) -> None:
     """完璧（ADR-0057）：当检索 query 包含多实体时，将原子事实按来源记忆血统或相关度挂载。"""
     if not results or not query:
@@ -1087,7 +1142,9 @@ def _attach_wanbi_facts(
         from lantai.retrieval.wanbi_retriever import search_atomic_facts_by_query
 
         def _do_search(s):
-            return search_atomic_facts_by_query(s, query, principal=principal, limit=5, as_of=as_of)
+            return search_atomic_facts_by_query(
+                s, query, principal=principal, limit=5, as_of=as_of, allowed_lanes=allowed_lanes
+            )
 
         if session is not None:
             facts = _do_search(session)
@@ -1178,7 +1235,7 @@ def _chronos_filter(items: list, as_of=None) -> list:
 
 
 def _age_multiplier(m) -> float:
-    """按衰减类计算 decay_multiplier（调试字段；procedural 恒 1.0）。"""
+    """按显式衰减类计算乘子，缺省时回退角色策略（procedural 恒 1.0）。"""
     from lantai.core.time import utcnow as _utcnow
     from lantai.memory.decay_class import decay_multiplier as _dm
 
@@ -1189,7 +1246,7 @@ def _age_multiplier(m) -> float:
     from lantai.memory.policies import get_cognitive_policy
 
     policy = get_cognitive_policy(getattr(m, "role", "observation"))
-    return _dm(policy.decay_class, days)
+    return _dm(getattr(m, "decay_class", None) or policy.decay_class, days)
 
 
 def _keyword_fallback(
@@ -1387,14 +1444,13 @@ def _keyword_fallback(
             )
         ):
             try:
-                from lantai.cognition.shiyi import ShiyiEngine
-
-                shiyi_eng = ShiyiEngine(session=session, principal=principal)
-                remedy_results = shiyi_eng.remedy_search_pipeline(
-                    query=query,
-                    domain=domain or "all",
-                    allow_domain_relax=True,
-                    limit=top_k,
+                remedy_results = _remedy_search(
+                    query,
+                    top_k,
+                    domain=domain,
+                    session=session,
+                    params=p,
+                    principal=principal,
                 )
                 remedy_results = _filter_remedy_federation(remedy_results, principal, session)
                 if remedy_results:
@@ -1509,14 +1565,13 @@ def _keyword_fallback(
             )
         ):
             try:
-                from lantai.cognition.shiyi import ShiyiEngine
-
-                shiyi_eng = ShiyiEngine(session=session, principal=principal)
-                remedy_results = shiyi_eng.remedy_search_pipeline(
-                    query=query,
-                    domain=domain or "all",
-                    allow_domain_relax=True,
-                    limit=top_k,
+                remedy_results = _remedy_search(
+                    query,
+                    top_k,
+                    domain=domain,
+                    session=session,
+                    params=p,
+                    principal=principal,
                 )
                 remedy_results = _filter_remedy_federation(remedy_results, principal, session)
                 if remedy_results:
@@ -1544,6 +1599,8 @@ def _keyword_fallback(
             return [], trace_steps
         return []
 
+    items = _suppress_echo_candidates(items, p, principal)
+
     # FTS BM25 + decay 融合
     bm25_ranks = {r[0]: idx for idx, r in enumerate(fts_bm25_results)}
     total_w = p.w_bm25 + p.w_fts + p.w_decay
@@ -1556,7 +1613,7 @@ def _keyword_fallback(
 
         policy = get_cognitive_policy(getattr(m, "role", "observation"))
         lane_boost = policy.base_boost
-        decay_class_name = policy.decay_class
+        decay_class_name = getattr(m, "decay_class", None) or policy.decay_class
 
         rrf_bm = 1.0 / (rrf_k + bm25_ranks[m.id] + 1) if m.id in bm25_ranks else 0.0
         bm25_score = p.w_bm25 * rrf_bm * 60.0
@@ -1587,7 +1644,7 @@ def _keyword_fallback(
                 "decay_multiplier": round(_age_multiplier(m), 4),
             }
 
-    scored = _apply_supersedes_order(scored, breakdowns, params=p)
+    scored = _apply_supersedes_order(scored, breakdowns, params=p, session=session)
     scored.sort(key=lambda x: x[0], reverse=True)
     results = []
     for s, m in scored[:top_k]:
@@ -1600,7 +1657,9 @@ def _keyword_fallback(
         if explain:
             item["explain"] = breakdowns.get(m.id)
         results.append(item)
-    _attach_wanbi_facts(results, query, session=session, principal=principal, as_of=as_of)
+    _attach_wanbi_facts(
+        results, query, session=session, principal=principal, as_of=as_of, allowed_lanes=lanes
+    )
 
     if trace:
         t4 = time.perf_counter()

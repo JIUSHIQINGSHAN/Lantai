@@ -5,6 +5,7 @@ RFC 5737 TEST-NET-1 的 `192.0.2.1`（保留不可路由地址）+ 极短超时�
 又能证明「非环回」这一类确实被抓得到——没有这条对照，count=0 的绿灯说明不了任何事。
 """
 
+import importlib.util
 import json
 import os
 import socket
@@ -15,10 +16,23 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.support import network_egress_tripwire as net
-
 LOOPBACK_REFUSED_PORT = 1  # 环回上几乎必然没人监听：立刻 ECONNREFUSED，不出网
 REMOTE_UNROUTABLE = "192.0.2.1"  # TEST-NET-1，保留地址，不可路由
+
+
+@pytest.fixture()
+def net():
+    """自测用独立插件实例，保留外层 pytest 已装载的监控及其台账。"""
+    source = Path(__file__).resolve().parent / "support" / "network_egress_tripwire.py"
+    spec = importlib.util.spec_from_file_location("egress_tripwire_selftest", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    original = socket.socket.connect
+    try:
+        yield module
+    finally:
+        module.pytest_unconfigure(SimpleNamespace())
+        assert socket.socket.connect is original, "自测改变了外层网络监控"
 
 
 def _try_connect(host, port, timeout=0.3):
@@ -34,7 +48,7 @@ def _try_connect(host, port, timeout=0.3):
 
 
 @pytest.fixture()
-def armed(tmp_path, monkeypatch):
+def armed(tmp_path, monkeypatch, net):
     """装载绊线并在用例结束后无条件还原全局。"""
     report = tmp_path / "egress.json"
     monkeypatch.setenv("LANTAI_GATE_EGRESS_REPORT", str(report))
@@ -48,7 +62,7 @@ def armed(tmp_path, monkeypatch):
         assert socket.socket.connect is original, "绊线没把 socket.socket.connect 还回来"
 
 
-def test_not_armed_without_report_path(monkeypatch):
+def test_not_armed_without_report_path(monkeypatch, net):
     """没给报告路径 = 整个不装载（零开销），调用方须按「未取证」处理。"""
     monkeypatch.delenv("LANTAI_GATE_EGRESS_REPORT", raising=False)
     original = socket.socket.connect
@@ -58,7 +72,7 @@ def test_not_armed_without_report_path(monkeypatch):
     assert net._state["report"] == ""
 
 
-def test_classify_targets():
+def test_classify_targets(net):
     """分类判据：环回（含 IPv6/localhost）不算出网，公网与保留地址算，非 inet 走 other。"""
     assert net.classify(("127.0.0.1", 5672))[0] == "loopback"
     assert net.classify(("::1", 8767, 0, 0))[0] == "loopback"
@@ -77,7 +91,7 @@ def test_arming_writes_head_and_restores_global(armed):
     assert head["armed"] is True
 
 
-def test_records_remote_and_spares_loopback(armed, request):
+def test_records_remote_and_spares_loopback(armed, request, net):
     """真出网意图必须被点名；环回不许算作出网；自检出网必须被正确申报。"""
     report, _ = armed
     nodeid = request.node.nodeid
@@ -101,7 +115,7 @@ def test_records_remote_and_spares_loopback(armed, request):
     assert data["declared_probes"] == sorted(net.DECLARED_EGRESS_PROBES)
 
 
-def test_double_arm_does_not_stack_patches(monkeypatch, tmp_path):
+def test_double_arm_does_not_stack_patches(monkeypatch, tmp_path, net):
     """幂等：重复装载不许把 tracer 记成「原函数」，否则 unconfigure 还原的是补丁。"""
     report = tmp_path / "egress.json"
     monkeypatch.setenv("LANTAI_GATE_EGRESS_REPORT", str(report))
@@ -114,7 +128,7 @@ def test_double_arm_does_not_stack_patches(monkeypatch, tmp_path):
     assert socket.socket.connect is original, "第二次装载导致补丁残留"
 
 
-def test_declared_sentinel_excludes_only_declared_records():
+def test_declared_sentinel_excludes_only_declared_records(net):
     """申报哨兵是纯谓词：白名单内的记录被排除，其余（含缺 test 字段）一律留下。"""
     declared = sorted(net.DECLARED_EGRESS_PROBES)[0]
     rows = [

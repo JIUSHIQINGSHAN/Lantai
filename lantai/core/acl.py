@@ -142,6 +142,41 @@ def viewer_of(principal) -> str:
     )
 
 
+def read_lanes(principal) -> list[str] | None:
+    """The principal's effective lane binding for read-side checks."""
+    if principal is None or bool(getattr(principal, "is_admin", False)):
+        return None
+    lanes = getattr(principal, "allowed_lanes", None)
+    agent_id = getattr(principal, "agent_id", None)
+    bindings = active_bindings()
+    if agent_id and bindings:
+        lanes = bindings.get(agent_id) or []
+    return lanes
+
+
+def memory_is_visible(
+    principal,
+    *,
+    user_id: str | None,
+    tenant_id: str | None = None,
+    lane: str | None = None,
+    allowed_lanes: list[str] | None = None,
+) -> bool:
+    """Read scope for a memory row, preserving legacy NULL attribution."""
+    row_lane = lane or settings.RAW_MEMORY_DEFAULT_LANE
+    if allowed_lanes is not None and row_lane not in allowed_lanes:
+        return False
+    if principal is None or bool(getattr(principal, "is_admin", False)):
+        return True
+    if (user_id or None) not in (None, viewer_of(principal)):
+        return False
+    principal_tenant = getattr(principal, "tenant_id", None)
+    if tenant_id and principal_tenant and tenant_id != principal_tenant:
+        return False
+    lanes = read_lanes(principal)
+    return lanes is None or row_lane in lanes
+
+
 # 显式系统身份（票 `.scratch/mcp-identity-gaps/06`）：worker / scheduler
 # 要"全表"时**显式传这个 user_id**，不再靠 `principal=None` 蒙混过关。
 #

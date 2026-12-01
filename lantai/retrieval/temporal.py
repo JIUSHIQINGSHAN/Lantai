@@ -137,7 +137,8 @@ def temporal_view_filter(
 
     返回 (kept_items, explain_map)。explain_map: {id: temporal 分项 dict}。
     - 当前态视图（全部参数缺省）：原样返回，零回归铁律；
-    - as_of：asof_matches 判定，未命中且 strict → 剔除；unknown_soft 乘 fuzzy_penalty；
+    - as_of：asof_matches 判定，未命中且 strict → 剔除；
+      missed_soft / unknown_soft 乘 fuzzy_penalty，与 fuzzy 时间重叠时仅乘一次；
     - time_from/time_to：window_matches 判定，未命中剔除（显式窗口语义）；
       unknown_soft 同样乘子降权（I4 不剔除）；
     - as_of_recorded：事务轴近似（created_at <= as_of_recorded），v2 完整版边界。
@@ -165,7 +166,7 @@ def temporal_view_filter(
                 keep = False  # 事务轴：兰台当时还不知道（近似语义，spec §3.2 v2 边界）
         if not keep:
             continue
-        if matched_by in ("unknown_soft",) or (
+        if matched_by in ("unknown_soft", "missed_soft") or (
             m.event_time is not None and m.event_time_precision == "fuzzy"
         ):
             # 软降权（I4：降权不剔除）作用在**本地副本**上（票

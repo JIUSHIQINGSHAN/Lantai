@@ -139,11 +139,11 @@ def causal_chain_route(
 
 @router.delete("/edges/{edge_id}")
 def remove_edge_route(edge_id: str, principal=Depends(get_current_user)):
-    """删除记忆关系（含归属校验，P0 票04）"""
+    """删除记忆关系，同时校验边归属与仍存在的端点范围。"""
     from sqlmodel import select
 
     from lantai.core.acl import ensure_can_delete
-    from lantai.models.tables import MemoryEdge
+    from lantai.models.tables import MemoryEdge, MemoryItem
     from lantai.storage.db import get_session
 
     with get_session() as s:
@@ -152,6 +152,16 @@ def remove_edge_route(edge_id: str, principal=Depends(get_current_user)):
             ensure_can_delete(
                 principal, resource_user_id=edge.user_id, resource_tenant_id=edge.tenant_id
             )
+            # Missing endpoints must not prevent an authorized owner cleaning stale edges.
+            for memory_id in (edge.source_memory_id, edge.target_memory_id):
+                memory = s.get(MemoryItem, memory_id)
+                if memory is not None:
+                    ensure_can_delete(
+                        principal,
+                        resource_user_id=memory.user_id,
+                        resource_tenant_id=memory.tenant_id,
+                        lane=memory.lane,
+                    )
     if remove_edge(edge_id):
         return {"ok": True}
     raise HTTPException(404, "edge not found")

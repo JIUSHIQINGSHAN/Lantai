@@ -7,9 +7,11 @@
 import re
 from typing import Any
 
-from sqlmodel import Session, col, select
+from sqlalchemy import BigInteger, Integer, String, and_, case, cast, false, func, literal
+from sqlalchemy.sql.elements import ColumnElement
+from sqlmodel import Session, col, or_, select
 
-from lantai.core.acl import viewer_of
+from lantai.core.acl import read_lanes, viewer_of
 from lantai.core.time import iso_utc, utcnow
 from lantai.models.tables import FactAtomic, FactEntity, MemoryItem
 
@@ -30,12 +32,93 @@ def fact_source_alive_clause():
 _source_alive_clause = fact_source_alive_clause
 
 
-def _fact_scope(principal: Any = None):
-    """事实归属过滤：principal 为 None 或 admin 时放行，否则限制 user_id 匹配或为 NULL。"""
-    if principal is None or bool(getattr(principal, "is_admin", False)):
-        return None
-    viewer = viewer_of(principal)
-    return (FactAtomic.user_id == viewer) | (FactAtomic.user_id.is_(None))
+def fact_read_scope(
+    principal: Any = None, allowed_lanes: list[str] | None = None
+) -> ColumnElement[bool] | None:
+    """Fact and source scope, for queries with a LEFT JOIN to MemoryItem."""
+    if allowed_lanes == [] or read_lanes(principal) == []:
+        return false()
+    clauses = []
+    no_source = col(FactAtomic.source_memory_id).is_(None)
+    if principal is not None and not bool(getattr(principal, "is_admin", False)):
+        viewer = viewer_of(principal)
+        clauses.extend(
+            [
+                or_(FactAtomic.user_id == viewer, FactAtomic.user_id.is_(None)),
+                or_(no_source, MemoryItem.user_id == viewer, MemoryItem.user_id.is_(None)),
+            ]
+        )
+        tenant = getattr(principal, "tenant_id", None)
+        if tenant:
+            clauses.extend(
+                [
+                    or_(FactAtomic.tenant_id == tenant, FactAtomic.tenant_id.is_(None)),
+                    or_(no_source, MemoryItem.tenant_id == tenant, MemoryItem.tenant_id.is_(None)),
+                ]
+            )
+    # FactAtomic has no lane column: "fact" on graph output is a type label.
+    # Sourced facts inherit the source lane; sourceless legacy facts keep their scope.
+    for lanes in (allowed_lanes, read_lanes(principal)):
+        if lanes is not None:
+            clauses.append(or_(no_source, col(MemoryItem.lane).in_(lanes)))
+    return and_(*clauses) if clauses else None
+
+
+_fact_scope = fact_read_scope
+
+
+def _utc_microseconds(value: ColumnElement[Any]) -> ColumnElement[int]:
+    """Normalize ISO timestamps in SQLite without dropping fractional seconds."""
+    # Normalize whole seconds separately so SQLite cannot round the original fraction.
+    whole = cast(func.substr(value, 1, 19), String) + func.ltrim(
+        func.substr(value, 20), ".0123456789"
+    )
+    fraction = func.substr(value, 21)
+    digit_count = func.length(fraction) - func.length(func.ltrim(fraction, "0123456789"))
+    digits = cast(func.substr(fraction, 1, digit_count), String)
+    micros = case(
+        (
+            func.substr(value, 20, 1) == ".",
+            cast(func.substr(digits + "000000", 1, 6), Integer),
+        ),
+        else_=0,
+    )
+    return cast(func.strftime("%s", whole), BigInteger) * 1_000_000 + micros
+
+
+def fact_validity_clause(as_of: Any = None, *, include_source: bool = False) -> ColumnElement[bool]:
+    """Require a fact's half-open validity interval at one normalized instant."""
+    from lantai.retrieval.temporal import _ensure_utc
+
+    instant = iso_utc(_ensure_utc(as_of)) if as_of is not None else iso_utc(utcnow())
+    at = _utc_microseconds(literal(instant))
+    clauses = [
+        or_(
+            FactAtomic.valid_from.is_(None),
+            _utc_microseconds(col(FactAtomic.valid_from)) <= at,
+        ),
+        or_(
+            FactAtomic.valid_to.is_(None),
+            _utc_microseconds(col(FactAtomic.valid_to)) > at,
+        ),
+    ]
+    if include_source:
+        clauses.append(
+            or_(
+                col(FactAtomic.source_memory_id).is_(None),
+                and_(
+                    or_(
+                        MemoryItem.valid_from.is_(None),
+                        _utc_microseconds(col(MemoryItem.valid_from)) <= at,
+                    ),
+                    or_(
+                        MemoryItem.valid_to.is_(None),
+                        _utc_microseconds(col(MemoryItem.valid_to)) > at,
+                    ),
+                ),
+            )
+        )
+    return and_(*clauses)
 
 
 def _hydrate_facts_with_projections(session: Session, facts: list[FactAtomic]) -> list[dict]:
@@ -120,6 +203,7 @@ def search_atomic_facts_by_query(
     principal: Any = None,
     limit: int = 5,
     as_of: Any = None,
+    allowed_lanes: list[str] | None = None,
 ) -> list[dict]:
     """通过 query 中的实体名或子串反查原子事实。
 
@@ -161,13 +245,11 @@ def search_atomic_facts_by_query(
         .where(_source_alive_clause())
     )
 
-    scope = _fact_scope(principal)
+    scope = _fact_scope(principal, allowed_lanes)
     if scope is not None:
         stmt_fact = stmt_fact.where(scope)
 
     # 统一过滤条件：实体反查命中的 fact_ids 或 statement 包含检索词
-    from sqlmodel import or_
-
     conditions = []
     if matched_fact_ids:
         conditions.append(col(FactAtomic.id).in_(list(matched_fact_ids)))
@@ -181,34 +263,8 @@ def search_atomic_facts_by_query(
     if conditions:
         stmt_fact = stmt_fact.where(or_(*conditions))
 
-    # 时态有效切片（ADR-0048 更漏 / v0.28 稽古）
-    # 当指定 as_of 时，按历史时点截断（防未来事实污染历史）：
-    # (valid_from IS NULL OR valid_from <= as_of) 且 (valid_to IS NULL OR valid_to > as_of)
-    # 使用 func.datetime 抹平 SQLite 中 +00:00 与 Z 的词法 ASCII 偏差
-    from sqlalchemy import func
-
-    if as_of is not None:
-        from lantai.retrieval.temporal import _ensure_utc
-
-        # as_of 形参 Any：datetime 与 ISO 字符串双收（调用面有传 str，如 jigu
-        # 冒烟与 MCP 面）——先 _ensure_utc 归一 datetime 再 iso_utc（票 53：
-        # iso_utc 只收 datetime，str 直传会炸；挂载链零阻断会吞成空事实）
-        as_of_iso = iso_utc(_ensure_utc(as_of))
-        stmt_fact = stmt_fact.where(
-            (FactAtomic.valid_from.is_(None))
-            | (func.datetime(FactAtomic.valid_from) <= func.datetime(as_of_iso))
-        )
-        stmt_fact = stmt_fact.where(
-            (FactAtomic.valid_to.is_(None))
-            | (func.datetime(FactAtomic.valid_to) > func.datetime(as_of_iso))
-        )
-    else:
-        # 默认当前态：valid_to IS NULL 或 valid_to > now
-        now_iso = iso_utc(utcnow())
-        stmt_fact = stmt_fact.where(
-            (FactAtomic.valid_to.is_(None))
-            | (func.datetime(FactAtomic.valid_to) > func.datetime(now_iso))
-        )
+    # Current and historical queries both exclude future and expired facts.
+    stmt_fact = stmt_fact.where(fact_validity_clause(as_of))
 
     facts = session.exec(stmt_fact.limit(limit)).all()
     return _hydrate_facts_with_projections(session, list(facts))
