@@ -168,6 +168,18 @@ class TestQijuzhuParamGaps:
             with pytest.raises(ValueError):
                 handle_qijuzhu_chronicle({"days": 7, "limit": bad})
 
+    def test_cluster_gap_out_of_bounds_rejected(self, mem_db):
+        """时间轴聚类间隔与 REST 契约保持 [1, 1440] 边界。"""
+        for bad in (0, -1, 1441):
+            with pytest.raises(ValueError):
+                handle_qijuzhu_chronicle({"days": 7, "cluster_gap_minutes": bad})
+
+    def test_cluster_gap_on_daily_query_is_reported_unused(self, mem_db):
+        """单日纪事不消费时间轴参数时，响应必须明示。"""
+        result = handle_qijuzhu_chronicle({"days": 1, "cluster_gap_minutes": 45})
+
+        assert any("cluster_gap_minutes" in warning for warning in result["warnings"])
+
     def test_bad_date_clear_message(self, mem_db):
         """裸 strptime 修复前报「time data ... does not match」（调用方无从自查），
         修复后 ValueError 带 YYYY-MM-DD 指引。"""

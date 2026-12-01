@@ -82,11 +82,7 @@ def resolve_federation_id(
 
 def federation_visible(principal: Principal | None, federation_id: str | None) -> bool:
     """Whether a row's federation is visible to the current principal."""
-    if (
-        principal is None
-        or bool(getattr(principal, "is_admin", False))
-        or is_system_viewer(principal)
-    ):
+    if bool(getattr(principal, "is_admin", False)) or is_system_viewer(principal):
         return True
     current = getattr(principal, "federation_id", None)
     return federation_id is None or federation_id == current
@@ -96,11 +92,7 @@ def federation_scope_clause(
     model: type[SQLModel], principal: Principal | None
 ) -> ColumnElement[bool] | None:
     """Return a fail-closed SQL predicate; NULL rows are legacy-compatible."""
-    if (
-        principal is None
-        or bool(getattr(principal, "is_admin", False))
-        or is_system_viewer(principal)
-    ):
+    if bool(getattr(principal, "is_admin", False)) or is_system_viewer(principal):
         return None
     federation_id = getattr(principal, "federation_id", None)
     if federation_id:

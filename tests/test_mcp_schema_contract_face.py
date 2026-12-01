@@ -240,6 +240,8 @@ def test_qijuzhu_chronicle_branch_scoped_params_declared():
     """date/detail_level 仅单日分支生效必须写进 schema description（不再暗示全程生效）。"""
     mod = _load_mcp()
     props = mod.TOOLS["qijuzhu_chronicle"]["inputSchema"]["properties"]
+    assert "cluster_gap_minutes" in props
+    assert "[1, 1440]" in props["cluster_gap_minutes"]["description"]
     assert "days=1" in props["date"].get("description", ""), props["date"]
     assert "days=1" in props["detail_level"].get("description", ""), props["detail_level"]
 

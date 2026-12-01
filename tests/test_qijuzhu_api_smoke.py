@@ -68,8 +68,14 @@ class TestQijuzhuApiSmoke:
         assert daily["metrics"]["total_events"] >= 1
 
         # 2. get_timeline_service
-        timeline = get_timeline_service(days=3, limit=10, principal=p)
+        timeline = get_timeline_service(
+            days=3,
+            limit=10,
+            cluster_gap_minutes=45,
+            principal=p,
+        )
         assert timeline["days"] == 3
+        assert timeline["cluster_gap_minutes"] == 45
         assert len(timeline["events"]) >= 1
 
     def test_seam2_rest_endpoints(self):
@@ -93,13 +99,14 @@ class TestQijuzhuApiSmoke:
         # 2. GET /qijuzhu/timeline
         resp2 = client.get(
             "/qijuzhu/timeline",
-            params={"days": 2, "limit": 20},
+            params={"days": 2, "limit": 20, "cluster_gap_minutes": 45},
             headers={"X-API-Key": "test"},
         )
         assert resp2.status_code == 200
         d2 = resp2.json()
         assert "events" in d2
         assert d2["days"] == 2
+        assert d2["cluster_gap_minutes"] == 45
 
         # 3. GET /qijuzhu/dates/{date_str}
         resp3 = client.get(

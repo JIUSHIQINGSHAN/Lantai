@@ -10,7 +10,9 @@
 import sqlite3
 
 import pytest
+from sqlmodel import Session, create_engine, select
 
+from lantai.models.tables import ApiKey
 from lantai.storage.db import CURRENT_SCHEMA_VERSION, apply_migrations
 
 
@@ -475,7 +477,8 @@ class TestIndexCreationFailureIsLogged:
 
 def test_v49_adds_tongpao_fields_and_scoped_crystal_uniqueness_idempotently(tmp_path):
     """v47 SQLite 数据库升级后补齐联邦列并拆除结晶全局唯一，不丢旧数据。"""
-    conn = sqlite3.connect(str(tmp_path / "v47-tongpao.db"))
+    database_path = tmp_path / "v47-tongpao.db"
+    conn = sqlite3.connect(str(database_path))
     conn.executescript(
         """
         CREATE TABLE memoryitem (id TEXT PRIMARY KEY, content TEXT);
@@ -489,11 +492,20 @@ def test_v49_adds_tongpao_fields_and_scoped_crystal_uniqueness_idempotently(tmp_
             source_agent_id TEXT,
             shared_scope TEXT
         );
-        CREATE TABLE api_keys (id TEXT PRIMARY KEY, key_hash TEXT, user_id TEXT);
+        CREATE TABLE api_keys (
+            id TEXT PRIMARY KEY,
+            key_hash TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            allowed_lanes JSON NOT NULL DEFAULT '[]',
+            rate_limit_rpm INTEGER NOT NULL DEFAULT 60,
+            created_at DATETIME NOT NULL,
+            is_active BOOLEAN NOT NULL DEFAULT 1
+        );
         INSERT INTO memoryitem (id, content) VALUES ('m-old', '旧记忆');
         INSERT INTO memorycandidate (id, summary) VALUES ('c-old', '旧候选');
         INSERT INTO skillcrystal (id, skill_name) VALUES ('s-old', '旧结晶');
-        INSERT INTO api_keys (id, key_hash, user_id) VALUES ('k-old', 'hash', 'user-old');
+        INSERT INTO api_keys (id, key_hash, user_id, created_at)
+        VALUES ('key-old', 'hash-old', 'user-old', '2026-11-25T00:00:00');
         PRAGMA user_version = 47;
         """
     )
@@ -510,7 +522,7 @@ def test_v49_adds_tongpao_fields_and_scoped_crystal_uniqueness_idempotently(tmp_
         "shadow_state",
         "last_evaluated_at",
     }.issubset(_columns(conn, "skillcrystal"))
-    assert {"agent_id"}.issubset(_columns(conn, "api_keys"))
+    assert {"tenant_id", "agent_id"}.issubset(_columns(conn, "api_keys"))
     assert conn.execute("SELECT id, content, federation_id FROM memoryitem").fetchone() == (
         "m-old",
         "旧记忆",
@@ -525,19 +537,17 @@ def test_v49_adds_tongpao_fields_and_scoped_crystal_uniqueness_idempotently(tmp_
         "SELECT id, replica_agent_ids, failure_count, shadow_state, last_evaluated_at "
         "FROM skillcrystal"
     ).fetchone() == ("s-old", "[]", 0, "candidate", None)
-    assert conn.execute("SELECT id, agent_id FROM api_keys").fetchone() == ("k-old", None)
+    assert conn.execute("SELECT id, agent_id FROM api_keys").fetchone() == ("key-old", None)
 
     indexes = {
         table: {row[1] for row in conn.execute(f'PRAGMA index_list("{table}")')}
-        for table in ("memoryitem", "memorycandidate", "skillcrystal")
+        for table in ("memoryitem", "memorycandidate", "skillcrystal", "api_keys")
     }
     assert "ix_memoryitem_federation_id" in indexes["memoryitem"]
     assert "ix_memorycandidate_federation_id" in indexes["memorycandidate"]
     assert "ix_skillcrystal_federation_id" in indexes["skillcrystal"]
     assert "ix_skillcrystal_shadow_state" in indexes["skillcrystal"]
-    assert "ix_api_keys_agent_id" in {
-        row[1] for row in conn.execute('PRAGMA index_list("api_keys")')
-    }
+    assert {"ix_api_keys_tenant_id", "ix_api_keys_agent_id"}.issubset(indexes["api_keys"])
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert {"skillpromotionaudit", "swarm_knowledge_event"}.issubset(tables)
     scoped_indexes = {row[1] for row in conn.execute('PRAGMA index_list("skillcrystal")') if row[2]}
@@ -569,3 +579,11 @@ def test_v49_adds_tongpao_fields_and_scoped_crystal_uniqueness_idempotently(tmp_
     assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION
     assert conn.execute("SELECT content FROM memoryitem WHERE id='m-old'").fetchone() == ("旧记忆",)
     conn.close()
+
+    engine = create_engine(f"sqlite:///{database_path}")
+    with Session(engine) as session:
+        api_key = session.exec(select(ApiKey).where(ApiKey.id == "key-old")).one()
+        assert api_key.user_id == "user-old"
+        assert api_key.agent_id is None
+        assert api_key.tenant_id is None
+    engine.dispose()

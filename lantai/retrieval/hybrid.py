@@ -479,6 +479,49 @@ def hybrid_search(
     )
 
 
+def _filter_remedy_federation(results: list[dict], principal, session=None) -> list[dict]:
+    """补救结果缺少归属元数据，按 SQLite 真源核验联邦与 Agent 私有边界。"""
+    if not results or bool(getattr(principal, "is_admin", False)) or _is_system_viewer(principal):
+        return results
+    memory_ids = {(result.get("memory") or {}).get("id") for result in results}
+    memory_ids.discard(None)
+    if not memory_ids:
+        return []
+
+    def _visible_ids(s):
+        stmt = select(MemoryItem.id).where(MemoryItem.id.in_(memory_ids))
+        agent_id = getattr(principal, "agent_id", None)
+        if agent_id:
+            stmt = stmt.where(
+                or_(
+                    MemoryItem.agent_id == agent_id,
+                    MemoryItem.agent_id.is_(None),
+                    MemoryItem.shared_scope == "swarm_shared",
+                )
+            )
+        federation_id = getattr(principal, "federation_id", None)
+        tenant_id = getattr(principal, "tenant_id", None)
+        user_id = getattr(principal, "user_id", None)
+        scope = MemoryItem.federation_id.is_(None)
+        if federation_id and tenant_id and user_id:
+            scope = or_(
+                scope,
+                and_(
+                    MemoryItem.federation_id == federation_id,
+                    MemoryItem.tenant_id == tenant_id,
+                    MemoryItem.user_id == user_id,
+                ),
+            )
+        return set(s.exec(stmt.where(scope)).all())
+
+    if session is not None:
+        visible_ids = _visible_ids(session)
+    else:
+        with db.get_session() as s:
+            visible_ids = _visible_ids(s)
+    return [result for result in results if (result.get("memory") or {}).get("id") in visible_ids]
+
+
 def _remedy_contract_conflict(
     *,
     memory_types,
@@ -714,13 +757,18 @@ def _hybrid_search_impl(
                     )
                 )
             federation_id = getattr(principal, "federation_id", None)
-            # Legacy rows have no federation assignment; retain their pre-federation
-            # visibility while never exposing rows assigned to another federation.
-            if federation_id:
+            tenant_id = getattr(principal, "tenant_id", None)
+            user_id = getattr(principal, "user_id", None)
+            # 绑定行要求完整三元归属；NULL 联邦旧行仍沿用上方历史归属契约。
+            if federation_id and tenant_id and user_id:
                 stmt = stmt.where(
                     or_(
-                        MemoryItem.federation_id == federation_id,
                         MemoryItem.federation_id.is_(None),
+                        and_(
+                            MemoryItem.federation_id == federation_id,
+                            MemoryItem.tenant_id == tenant_id,
+                            MemoryItem.user_id == user_id,
+                        ),
                     )
                 )
             else:
@@ -796,6 +844,7 @@ def _hybrid_search_impl(
                     allow_domain_relax=True,
                     limit=top_k,
                 )
+                remedy_results = _filter_remedy_federation(remedy_results, principal, session)
                 if remedy_results:
                     if trace:
                         t_rem = time.perf_counter()
@@ -1262,9 +1311,10 @@ def _keyword_fallback(
                         # 与 `fts.py` 两处、向量通道（票 15）、其余读侧
                         # scope 同一口径；写侧（`ensure_can_delete`）
                         # 形状不同，不能照抄。
+                        viewer = getattr(principal, "user_id", None) or "default"
                         stmt = stmt.where(
                             or_(
-                                MemoryItem.user_id == principal.user_id,
+                                MemoryItem.user_id == viewer,
                                 MemoryItem.user_id.is_(None),
                             )
                         )
@@ -1279,6 +1329,32 @@ def _keyword_fallback(
                                     MemoryItem.tenant_id.is_(None),
                                 )
                             )
+                        # Match the final visibility gate before consuming the
+                        # bounded LIKE candidate slots.
+                        if getattr(principal, "agent_id", None):
+                            stmt = stmt.where(
+                                or_(
+                                    MemoryItem.agent_id == principal.agent_id,
+                                    MemoryItem.agent_id.is_(None),
+                                    MemoryItem.shared_scope == "swarm_shared",
+                                )
+                            )
+                        federation_id = getattr(principal, "federation_id", None)
+                        tenant_id = getattr(principal, "tenant_id", None)
+                        user_id = getattr(principal, "user_id", None)
+                        if federation_id and tenant_id and user_id:
+                            stmt = stmt.where(
+                                or_(
+                                    MemoryItem.federation_id.is_(None),
+                                    and_(
+                                        MemoryItem.federation_id == federation_id,
+                                        MemoryItem.tenant_id == tenant_id,
+                                        MemoryItem.user_id == user_id,
+                                    ),
+                                )
+                            )
+                        else:
+                            stmt = stmt.where(MemoryItem.federation_id.is_(None))
                     # session 收窄已摘除（票 18 implement 轮裁决）：终闸
                     # `_query_items` 从不过滤 session、向量通道同样不过——此处
                     # `session_id == ?` 是与终闸相反的孤儿语义，带头调用还会
@@ -1320,6 +1396,7 @@ def _keyword_fallback(
                     allow_domain_relax=True,
                     limit=top_k,
                 )
+                remedy_results = _filter_remedy_federation(remedy_results, principal, session)
                 if remedy_results:
                     if trace:
                         t_rem = time.perf_counter()
@@ -1364,11 +1441,17 @@ def _keyword_fallback(
                     )
                 )
             federation_id = getattr(principal, "federation_id", None)
-            if federation_id:
+            tenant_id = getattr(principal, "tenant_id", None)
+            user_id = getattr(principal, "user_id", None)
+            if federation_id and tenant_id and user_id:
                 stmt = stmt.where(
                     or_(
-                        MemoryItem.federation_id == federation_id,
                         MemoryItem.federation_id.is_(None),
+                        and_(
+                            MemoryItem.federation_id == federation_id,
+                            MemoryItem.tenant_id == tenant_id,
+                            MemoryItem.user_id == user_id,
+                        ),
                     )
                 )
             else:
@@ -1435,6 +1518,7 @@ def _keyword_fallback(
                     allow_domain_relax=True,
                     limit=top_k,
                 )
+                remedy_results = _filter_remedy_federation(remedy_results, principal, session)
                 if remedy_results:
                     if trace:
                         t_rem = time.perf_counter()

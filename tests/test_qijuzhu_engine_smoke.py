@@ -11,14 +11,20 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, time, timedelta, timezone
 
 import pytest
 
 from lantai.cognition.qijuzhu import QijuzhuEngine
 from lantai.core.auth import Principal
 from lantai.core.time import utcnow
-from lantai.models.tables import Dossier, MemoryItem, MemoryProposal
+from lantai.models.tables import (
+    ConflictEvent,
+    Dossier,
+    MemoryCheckpoint,
+    MemoryItem,
+    MemoryProposal,
+)
 from lantai.storage import db
 
 
@@ -89,6 +95,8 @@ def _seed_proposal(
     tenant_id: str | None = None,
     status: str = "applied",
     created_at: datetime | None = None,
+    decided_at: datetime | None = None,
+    applied_at: datetime | None = None,
 ) -> MemoryProposal:
     t = created_at or utcnow()
     prop = MemoryProposal(
@@ -99,9 +107,38 @@ def _seed_proposal(
         tenant_id=tenant_id,
         status=status,
         created_at=t,
+        decided_at=decided_at,
+        applied_at=applied_at,
     )
     session.add(prop)
     return prop
+
+
+def _seed_conflict(
+    session,
+    *,
+    id: str,
+    memory_id: str,
+    incoming_ref: str,
+    status: str = "resolved",
+    created_at: datetime | None = None,
+    resolved_at: datetime | None = None,
+) -> ConflictEvent:
+    t = created_at or utcnow()
+    conflict = ConflictEvent(
+        id=id,
+        memory_id=memory_id,
+        incoming_ref=incoming_ref,
+        rule_name="temporal_consistency",
+        kind="mutex",
+        detail={"resolution": "keep latest"},
+        status=status,
+        resolved_by="arbiter",
+        created_at=t,
+        resolved_at=resolved_at or t,
+    )
+    session.add(conflict)
+    return conflict
 
 
 class TestQijuzhuEngineSmoke:
@@ -300,3 +337,271 @@ class TestQijuzhuEngineSmoke:
             alice_event_ids = {e.get("ref_id") for e in alice_chronicle["chronicle_events"]}
             assert "mem-qjz-restricted-lane" not in alice_event_ids
             assert "mem-qjz-alice-only" in alice_event_ids
+
+    def test_holographic_digest_exposes_facets_and_event_time_axis(self):
+        """日度简报应同时暴露事件类型、时间跨度与事件时间轴切面。"""
+        created = datetime.now(UTC)
+        event_time = created - timedelta(days=2)
+        with db.get_session() as session:
+            _seed_memory(
+                session,
+                id="mem-qjz-event-axis",
+                content="规则在两日前已经生效，本日才完成归档",
+                lane="rule",
+                decay_class="procedural",
+                created_at=created,
+            )
+            memory = session.get(MemoryItem, "mem-qjz-event-axis")
+            memory.event_time = event_time
+            memory.event_time_precision = "day"
+            _seed_conflict(
+                session,
+                id="conf-qjz-1",
+                memory_id="mem-qjz-event-axis",
+                incoming_ref="incoming-rule",
+                created_at=created,
+            )
+            session.commit()
+
+            result = QijuzhuEngine(
+                session=session,
+                principal=Principal(user_id="user-alice"),
+            ).get_daily_chronicle(date=created.astimezone().strftime("%Y-%m-%d"))
+
+            assert result["metrics"]["event_type_counts"]["conflict_arbitrated"] == 1
+            assert result["metrics"]["temporal_span"]["start"]
+            assert result["temporal_facets"]
+            assert result["holographic_summary"]["event_type_counts"]["rule_established"] >= 1
+            event = next(
+                e for e in result["chronicle_events"] if e["ref_id"] == "mem-qjz-event-axis"
+            )
+            assert event["timestamp"] == created.isoformat()
+            assert event["event_time"] == event_time.isoformat()
+            assert result["event_time_facets"][0]["date"] == event_time.astimezone().strftime(
+                "%Y-%m-%d"
+            )
+
+    def test_timeline_uses_left_closed_right_open_window(self):
+        """滑动窗口包含左端，排除右端及其后的事件。"""
+        anchor = datetime(2026, 11, 27, 4, tzinfo=UTC)
+        start = anchor - timedelta(days=1)
+        timestamps = {
+            "before-start": start - timedelta(microseconds=1),
+            "at-start": start,
+            "before-end": anchor - timedelta(microseconds=1),
+            "at-end": anchor,
+            "after-end": anchor + timedelta(microseconds=1),
+        }
+        with db.get_session() as session:
+            for name, timestamp in timestamps.items():
+                _seed_memory(
+                    session,
+                    id=f"mem-qjz-boundary-{name}",
+                    content=f"时间窗口边界 {name}",
+                    user_id="user-boundary",
+                    created_at=timestamp,
+                )
+            session.commit()
+
+            timeline = QijuzhuEngine(
+                session=session,
+                principal=Principal(user_id="user-boundary"),
+            ).get_timeline(days=1, limit=20, now=anchor)
+
+            assert timeline["window_start"] == "2026-11-26T04:00:00.000000+00:00"
+            assert timeline["window_end"] == "2026-11-27T04:00:00.000000+00:00"
+            assert [event["ref_id"] for event in timeline["events"]] == [
+                "mem-qjz-boundary-before-end",
+                "mem-qjz-boundary-at-start",
+            ]
+            assert timeline["total_matched"] == 2
+
+    def test_timeline_clusters_close_events_and_preserves_temporal_facets(self):
+        """滑动时间轴应按时间邻近性形成稳定聚类，并保留日期切面。"""
+        anchor = datetime(2026, 11, 27, 12, tzinfo=datetime.now().astimezone().tzinfo).astimezone(
+            UTC
+        )
+        with db.get_session() as session:
+            for idx, offset in enumerate((1, 15, 20, 8 * 60), 1):
+                _seed_memory(
+                    session,
+                    id=f"mem-qjz-cluster-{idx}",
+                    content=f"时间轴事件 {idx}",
+                    user_id="user-cluster",
+                    created_at=anchor - timedelta(minutes=offset),
+                )
+            _seed_memory(
+                session,
+                id="mem-qjz-cluster-after-now",
+                content="窗口右沿之后的事件不应进入时间轴",
+                user_id="user-cluster",
+                created_at=anchor + timedelta(microseconds=1),
+            )
+            session.commit()
+
+            timeline = QijuzhuEngine(
+                session=session,
+                principal=Principal(user_id="user-cluster"),
+            ).get_timeline(days=2, limit=20, now=anchor, cluster_gap_minutes=30)
+
+            assert timeline["clusters"]
+            assert sorted(len(c["event_ids"]) for c in timeline["clusters"]) == [1, 3]
+            assert timeline["clusters"][0]["start"] >= timeline["clusters"][1]["start"]
+            assert timeline["temporal_facets"][0]["date"] == anchor.astimezone().date().isoformat()
+            assert all("cluster_id" in event for event in timeline["events"])
+            assert "mem-qjz-cluster-after-now" not in {
+                event["ref_id"] for event in timeline["events"]
+            }
+
+    def test_conflict_event_does_not_cross_user_boundary(self):
+        """冲突裁决事件必须继承被引用记忆的属主隔离。"""
+        now = utcnow()
+        with db.get_session() as session:
+            _seed_memory(
+                session,
+                id="mem-qjz-conflict-owner",
+                content="Alice 的冲突记忆",
+                user_id="user-alice",
+                created_at=now,
+            )
+            _seed_conflict(
+                session,
+                id="conf-qjz-owner",
+                memory_id="mem-qjz-conflict-owner",
+                incoming_ref="private-incoming",
+                created_at=now,
+            )
+            session.commit()
+
+            result = QijuzhuEngine(
+                session=session,
+                principal=Principal(user_id="user-bob"),
+            ).get_daily_chronicle(date=now.astimezone().strftime("%Y-%m-%d"))
+
+            assert "conf-qjz-owner" not in {e["ref_id"] for e in result["chronicle_events"]}
+
+    def test_lifecycle_changes_stay_on_their_recorded_dates(self, param_env):
+        """创建、裁决和应用按各自记录时间出现在正确日期。"""
+        local_today = datetime.now().astimezone().date()
+        local_anchor = datetime.combine(
+            local_today,
+            time(hour=12),
+            tzinfo=datetime.now().astimezone().tzinfo,
+        )
+        created_at = local_anchor.astimezone(UTC)
+        decided_at = created_at + timedelta(days=1, hours=6)
+        applied_at = decided_at + timedelta(days=1)
+
+        with db.get_session() as session:
+            _seed_memory(
+                session,
+                id="mem-qjz-lifecycle-source",
+                content="生命周期测试的属主记忆",
+                user_id="user-lifecycle",
+                created_at=created_at,
+            )
+            _seed_memory(
+                session,
+                id="mem-qjz-lifecycle-previous-day",
+                content="前一日用于对照的记忆",
+                user_id="user-lifecycle",
+                created_at=created_at - timedelta(days=1),
+            )
+            _seed_proposal(
+                session,
+                id="prop-qjz-lifecycle",
+                proposal_type="merge",
+                reason="稍后才裁决的提案",
+                user_id="user-lifecycle",
+                created_at=created_at,
+                decided_at=decided_at,
+                applied_at=applied_at,
+                status="applied",
+            )
+            _seed_conflict(
+                session,
+                id="conf-qjz-lifecycle",
+                memory_id="mem-qjz-lifecycle-source",
+                incoming_ref="incoming-lifecycle",
+                # Conflict ACL is inherited from the lifecycle source memory.
+                created_at=created_at,
+                resolved_at=decided_at,
+            )
+            checkpoint = MemoryCheckpoint(
+                id="checkpoint-qjz-lifecycle",
+                memory_id="mem-qjz-lifecycle-source",
+                version=2,
+                before={"content": "旧事实"},
+                after={"content": "修订后的事实"},
+                trigger="manual",
+                created_at=created_at,
+            )
+            session.add(checkpoint)
+            dossier = _seed_dossier(
+                session,
+                id="dos-qjz-lifecycle",
+                title="跨日卷宗",
+                goal="保留创建和更新时点",
+                milestones=[],
+                user_id="user-lifecycle",
+                created_at=created_at,
+            )
+            dossier.updated_at = decided_at
+            session.commit()
+
+            engine = QijuzhuEngine(
+                session=session,
+                principal=Principal(user_id="user-lifecycle"),
+            )
+            creation_day = engine.get_daily_chronicle(date=local_today)
+            decision_day = engine.get_daily_chronicle(date=local_today + timedelta(days=1))
+            application_day = engine.get_daily_chronicle(date=applied_at.astimezone().date())
+
+            creation_events = creation_day["chronicle_events"]
+            decision_events = decision_day["chronicle_events"]
+            assert creation_day["cognitive_delta"]["previous_date"] == (
+                local_today - timedelta(days=1)
+            ).strftime("%Y-%m-%d")
+            assert creation_day["cognitive_delta"]["previous_event_count"] == 1
+            assert creation_day["cognitive_delta"]["event_count_delta"] == 4
+            assert creation_day["cognitive_delta"]["event_type_delta"]["memory_ingested"] == 0
+            assert any(
+                event["ref_id"] == "prop-qjz-lifecycle"
+                and event["event_type"] == "proposal_created"
+                and event["meta"]["phase"] == "created"
+                for event in creation_events
+            )
+            assert any(
+                event["ref_id"] == "conf-qjz-lifecycle" and event["event_type"] == "conflict_open"
+                for event in creation_events
+            )
+            assert any(
+                event["ref_id"] == "checkpoint-qjz-lifecycle"
+                and event["event_type"] == "memory_revised"
+                for event in creation_events
+            )
+            assert any(
+                event["ref_id"] == "dos-qjz-lifecycle" and event["meta"]["phase"] == "created"
+                for event in creation_events
+            )
+            assert any(
+                event["ref_id"] == "prop-qjz-lifecycle"
+                and event["event_type"] == "proposal_decided"
+                and event["meta"]["phase"] == "decided"
+                for event in decision_events
+            )
+            assert any(
+                event["ref_id"] == "conf-qjz-lifecycle"
+                and event["event_type"] == "conflict_arbitrated"
+                for event in decision_events
+            )
+            assert any(
+                event["ref_id"] == "dos-qjz-lifecycle" and event["meta"]["phase"] == "updated"
+                for event in decision_events
+            )
+            assert any(
+                event["ref_id"] == "prop-qjz-lifecycle"
+                and event["event_type"] == "proposal_applied"
+                and event["meta"]["phase"] == "applied"
+                for event in application_day["chronicle_events"]
+            )

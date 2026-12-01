@@ -116,6 +116,7 @@ class ShiyiEngine:
         tenant_id: str | None,
         federation_id: str | None = None,
         shared_scope: str = "private",
+        agent_id: str | None = None,
         lane: str | None = None,
     ) -> bool:
         """行级安全隔离校验（宁漏不越权）。
@@ -131,9 +132,13 @@ class ShiyiEngine:
         if getattr(self.principal, "is_admin", False):
             return True
         lanes = getattr(self.principal, "allowed_lanes", None)
-        agent_id = getattr(self.principal, "agent_id", None)
-        if agent_id and active_bindings():
-            lanes = allowed_lanes(agent_id) or []
+        viewer_agent = getattr(self.principal, "agent_id", None)
+        if viewer_agent and active_bindings():
+            deployment_lanes = allowed_lanes(viewer_agent) or []
+            if getattr(self.principal, "workspace_bound", False) and lanes is not None:
+                lanes = [lane for lane in lanes if lane in deployment_lanes]
+            else:
+                lanes = deployment_lanes
         if lanes is not None and lane not in lanes:
             return False
         viewer = viewer_of(self.principal)
@@ -142,7 +147,20 @@ class ShiyiEngine:
 
         if tenant_id and tenant_id != current_tenant:
             return False
-        if federation_id and federation_id != current_federation:
+        if federation_id is not None and (
+            federation_id != current_federation
+            or not current_tenant
+            or tenant_id != current_tenant
+            or not getattr(self.principal, "user_id", None)
+            or owner_id != viewer
+        ):
+            return False
+        if (
+            viewer_agent
+            and agent_id is not None
+            and agent_id != viewer_agent
+            and shared_scope != "swarm_shared"
+        ):
             return False
         if shared_scope == "swarm_shared" and tenant_id and tenant_id == current_tenant:
             return True
@@ -254,6 +272,7 @@ class ShiyiEngine:
                             tenant_id=mem.tenant_id,
                             federation_id=getattr(mem, "federation_id", None),
                             shared_scope=mem.shared_scope,
+                            agent_id=mem.agent_id,
                             lane=mem.lane,
                         ):
                             continue
