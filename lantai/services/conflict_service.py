@@ -17,6 +17,7 @@
 from sqlalchemy import func
 from sqlmodel import Session, select
 
+from lantai.core.acl import memory_is_visible
 from lantai.core.time import iso_utc, utcnow
 from lantai.models.tables import ConflictEvent, MemoryItem
 from lantai.storage import db
@@ -34,7 +35,7 @@ def _conflict_owner_user_id(s, event_id: str) -> str | None:
     return item.user_id if item else None
 
 
-def _visible_conflict_ids(s, principal) -> set[str] | None:
+def _visible_conflict_ids(s, principal, *, event_id: str | None = None) -> set[str] | None:
     """当前 principal 可见的冲突 id 集合；None 表示 admin 全权（不过滤）。
 
     口径同 `work_item_service._owner_scope`：admin/system 全权；
@@ -56,12 +57,19 @@ def _visible_conflict_ids(s, principal) -> set[str] | None:
     from lantai.services.work_item_service import _viewer_of
 
     viewer = _viewer_of(principal)
-    rows = s.exec(
-        select(ConflictEvent.id, MemoryItem.user_id).join(
-            MemoryItem, ConflictEvent.memory_id == MemoryItem.id, isouter=True
-        )
-    ).all()
-    return {cid for cid, uid in rows if uid is not None and uid == viewer}
+    stmt = select(ConflictEvent.id, MemoryItem.user_id, MemoryItem.tenant_id, MemoryItem.lane).join(
+        MemoryItem, ConflictEvent.memory_id == MemoryItem.id, isouter=True
+    )
+    if event_id is not None:
+        stmt = stmt.where(ConflictEvent.id == event_id)
+    rows = s.exec(stmt).all()
+    return {
+        cid
+        for cid, uid, tenant, lane in rows
+        if uid is not None
+        and uid == viewer
+        and memory_is_visible(principal, user_id=uid, tenant_id=tenant, lane=lane)
+    }
 
 
 def list_conflict_events(limit: int = 50, status: str = "open", principal=None) -> dict:
@@ -109,12 +117,16 @@ def resolve_conflict_event(
         ev = s.get(ConflictEvent, event_id)
         if not ev:
             raise ValueError("conflict event not found")
-        if ev.status != "open":
-            raise ValueError(f"conflict event not open (status={ev.status})")
-
         if principal is not None:
+            from fastapi import HTTPException
+
             from lantai.core.acl import ensure_can_delete
 
+            visible = _visible_conflict_ids(s, principal, event_id=event_id)
+            if visible is not None and event_id not in visible:
+                raise HTTPException(
+                    status_code=403, detail="conflict not visible to this principal"
+                )
             item = s.get(MemoryItem, ev.memory_id)
             ensure_can_delete(
                 principal,
@@ -122,6 +134,9 @@ def resolve_conflict_event(
                 resource_tenant_id=item.tenant_id if item else None,
                 lane=item.lane if item else None,
             )
+
+        if ev.status != "open":
+            raise ValueError(f"conflict event not open (status={ev.status})")
 
         # 票 22 S6：裁决认领——「open → 终态」条件 UPDATE 原子翻转。此前
         # SELECT-判态-UPDATE 无守护：两人并发裁同一冲突双双 200、后写覆盖先写

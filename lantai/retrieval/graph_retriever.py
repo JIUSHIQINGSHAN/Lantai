@@ -9,8 +9,9 @@ from collections import deque
 
 from sqlmodel import Session, or_, select
 
-from lantai.core.acl import viewer_of
+from lantai.core.acl import memory_is_visible, read_lanes, viewer_of
 from lantai.core.logger import logger
+from lantai.core.time import utcnow
 from lantai.models.tables import MemoryEdge, MemoryItem
 from lantai.retrieval.hybrid import hybrid_search
 from lantai.storage import db
@@ -32,14 +33,16 @@ def _edge_scope(principal):
     if principal is None or bool(getattr(principal, "is_admin", False)):
         return None
     viewer = viewer_of(principal)
-    return (MemoryEdge.user_id == viewer) | (MemoryEdge.user_id.is_(None))
+    scope = (MemoryEdge.user_id == viewer) | (MemoryEdge.user_id.is_(None))
+    tenant = getattr(principal, "tenant_id", None)
+    if tenant:
+        scope &= (MemoryEdge.tenant_id == tenant) | (MemoryEdge.tenant_id.is_(None))
+    return scope
 
 
 def _owns(mem, principal) -> bool:
-    """行级归属判定（同 `memory_service._owns`，票 readside-gaps/15/17）。"""
-    if principal is None or bool(getattr(principal, "is_admin", False)):
-        return True
-    return (mem.user_id or None) in (None, viewer_of(principal))
+    """Memory ownership, tenant and lane scope before graph traversal."""
+    return memory_is_visible(principal, user_id=mem.user_id, tenant_id=mem.tenant_id, lane=mem.lane)
 
 
 def expand_graph_associations(
@@ -74,9 +77,24 @@ def expand_graph_associations(
     scope = _edge_scope(principal)
 
     def _traverse(s: Session) -> list[dict]:
-        visited = set(seeds)
+        authorized_seeds = []
+        for sid in seeds:
+            seed = s.get(MemoryItem, sid)
+            if (
+                seed is not None
+                and seed.status == "active"
+                and memory_is_visible(
+                    principal,
+                    user_id=seed.user_id,
+                    tenant_id=seed.tenant_id,
+                    lane=seed.lane,
+                    allowed_lanes=allowed_lanes,
+                )
+            ):
+                authorized_seeds.append(sid)
+        visited = set(authorized_seeds)
         expanded: list[dict] = []
-        queue = deque([(sid, 0) for sid in seeds])
+        queue = deque([(sid, 0) for sid in authorized_seeds])
 
         while queue and len(expanded) < max_expanded:
             curr_id, curr_hop = queue.popleft()
@@ -107,7 +125,6 @@ def expand_graph_associations(
                 if neighbor_id in visited:
                     continue
 
-                visited.add(neighbor_id)
                 next_hop = curr_hop + 1
 
                 # 读取邻居记忆项（session.get 是归属盲区，须补判定）
@@ -121,6 +138,7 @@ def expand_graph_associations(
                     continue
                 if allowed_lanes is not None and neighbor_item.lane not in allowed_lanes:
                     continue
+                visited.add(neighbor_id)
                 expanded.append(
                     {
                         "memory_id": neighbor_id,
@@ -142,24 +160,28 @@ def expand_graph_associations(
             from sqlmodel import col
 
             from lantai.models.tables import FactAtomic, FactEntity
-            from lantai.retrieval.wanbi_retriever import fact_source_alive_clause
+            from lantai.retrieval.wanbi_retriever import (
+                fact_read_scope,
+                fact_source_alive_clause,
+                fact_validity_clause,
+            )
 
             # 1. 从已访问的种子与邻居关联的 source_memory_id 反查对应事实
             source_ids = list(visited)
+            fact_scope = fact_read_scope(principal, allowed_lanes)
+            validity = fact_validity_clause(utcnow(), include_source=True)
             # X-01（P0-A）：fact_atomic 不随 memory 软删除级联，一跳反查必须 JOIN
             # 回来源判存活，否则已归档记忆的隐私原文以 content 回流图谱联想。
             f_stmt = (
                 select(FactAtomic)
                 .outerjoin(MemoryItem, col(FactAtomic.source_memory_id) == col(MemoryItem.id))
                 .where(fact_source_alive_clause())
+                .where(validity)
                 .where(col(FactAtomic.source_memory_id).in_(source_ids))
                 .where(FactAtomic.confidence >= min_edge_conf)
             )
-            if principal is not None and not bool(getattr(principal, "is_admin", False)):
-                viewer = viewer_of(principal)
-                f_stmt = f_stmt.where(
-                    (FactAtomic.user_id == viewer) | (FactAtomic.user_id.is_(None))
-                )
+            if fact_scope is not None:
+                f_stmt = f_stmt.where(fact_scope)
             facts = list(s.exec(f_stmt).all())
 
             # 2. 沿 fact_entity 做二度拓扑实体扩散：若已命中事实，查询包含相同实体的其他原子事实
@@ -186,16 +208,12 @@ def expand_graph_associations(
                                 col(FactAtomic.source_memory_id) == col(MemoryItem.id),
                             )
                             .where(fact_source_alive_clause())
+                            .where(validity)
                             .where(col(FactAtomic.id).in_(co_fact_ids))
                             .where(FactAtomic.confidence >= min_edge_conf)
                         )
-                        if principal is not None and not bool(
-                            getattr(principal, "is_admin", False)
-                        ):
-                            viewer = viewer_of(principal)
-                            f2_stmt = f2_stmt.where(
-                                (FactAtomic.user_id == viewer) | (FactAtomic.user_id.is_(None))
-                            )
+                        if fact_scope is not None:
+                            f2_stmt = f2_stmt.where(fact_scope)
                         f2_facts = s.exec(f2_stmt.limit(max_expanded - len(facts))).all()
                         facts.extend(f2_facts)
 
@@ -345,16 +363,32 @@ def graph_augmented_search(
     初筛结果本身就没收窄（票 15 修的 `vector_owner_filter` 到不了这里），
     种子集带着别人的记忆，图那一层再漏一次。
     """
+    bound_lanes = read_lanes(principal)
+    lanes = allowed_lanes
+    if bound_lanes is not None:
+        lanes = [lane for lane in bound_lanes if lanes is None or lane in lanes]
     # 1. 混合检索初筛
     primary_results = hybrid_search(
         query=query,
         top_k=top_k,
         domain=domain,
+        lanes=lanes,
         session=session,
         principal=principal,
     )
     if isinstance(primary_results, tuple):
         primary_results = primary_results[0]
+    primary_results = [
+        item
+        for item in primary_results
+        if memory_is_visible(
+            principal,
+            user_id=item.get("memory", {}).get("user_id"),
+            tenant_id=item.get("memory", {}).get("tenant_id"),
+            lane=item.get("memory", {}).get("lane"),
+            allowed_lanes=lanes,
+        )
+    ]
 
     # 2. 提取种子 ID
     seed_ids = []
@@ -369,14 +403,14 @@ def graph_augmented_search(
         max_hops=max_hops,
         min_edge_conf=min_edge_conf,
         session=session,
-        allowed_lanes=allowed_lanes,
+        allowed_lanes=lanes,
         principal=principal,
     )
 
     # 4. 更正闸（v0.68 票 13 病灶 5）：graph_expand 的 primary_results 与 /search
     # 同形漏 superseded 行（探针 `.scratch/_t13_probe_graph_expand_supersede.py`
     # 实锤 primary ids 含被取代旧值；立案探针读错返回键误判未复现，本轮实测翻案）。
-    # 种子提取保持取自未过滤集——图扩召行为逐字不变，闸只管输出面；本函数无
+    # 种子取自授权范围过滤后、更正闸之前的集合；更正闸只管输出面。本函数无
     # 时效视图参数，无需 temporal 跳过分支；开关沿用 SHELL_HOOK_SUPERSEDED_GUARD
     # （闸本体自检，与 /search、MCP、shell_hook 同一开关）。
     from lantai.retrieval.supersede import _apply_supersede_guard

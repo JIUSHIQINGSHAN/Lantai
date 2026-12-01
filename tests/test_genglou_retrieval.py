@@ -161,6 +161,61 @@ class TestViewFilterIntegration:
         assert [i.id for i in kept] == ["evs-unknown"]
         assert explain["evs-unknown"]["matched_by"] == "unknown_soft"
 
+    @pytest.mark.parametrize(
+        ("mode", "strict", "expected_score", "matched_by"),
+        [
+            ("validity", False, 1.0, "validity"),
+            ("future", False, 0.8, "missed_soft"),
+            ("expired", False, 0.8, "missed_soft"),
+            ("event_miss", False, 0.8, "missed_soft"),
+            ("fuzzy_hit", False, 0.8, "event_interval"),
+            ("fuzzy_miss", False, 0.8, "missed_soft"),
+            ("unknown", False, 0.8, "unknown_soft"),
+            ("unknown", True, 0.8, "unknown_soft"),
+            ("future", True, None, ""),
+            ("expired", True, None, ""),
+            ("event_miss", True, None, ""),
+        ],
+    )
+    def test_as_of_soft_penalty_contract(self, mode, strict, expected_score, matched_by):
+        as_of = datetime(2026, 9, 10, tzinfo=UTC)
+        fields = {
+            "validity": {
+                "valid_from": as_of - timedelta(days=1),
+                "valid_to": as_of + timedelta(days=1),
+            },
+            "future": {"valid_from": as_of + timedelta(days=1)},
+            "expired": {"valid_to": as_of - timedelta(days=1)},
+            "event_miss": {
+                "event_time": as_of - timedelta(days=30),
+                "event_time_precision": "day",
+            },
+            "fuzzy_hit": {
+                "event_time": as_of - timedelta(hours=1),
+                "event_time_precision": "fuzzy",
+            },
+            "fuzzy_miss": {
+                "event_time": as_of - timedelta(days=30),
+                "event_time_precision": "fuzzy",
+            },
+            "unknown": {},
+        }
+        memory = _mem(decay_score=1.0, **fields[mode])
+        kept, explain = temporal_view_filter(
+            [memory], as_of=as_of, strict=strict, fuzzy_penalty=0.8
+        )
+
+        assert memory.decay_score == 1.0
+        if expected_score is None:
+            assert kept == []
+            assert explain == {}
+        else:
+            assert len(kept) == 1
+            assert kept[0].decay_score == pytest.approx(expected_score)
+            assert explain[memory.id]["matched_by"] == matched_by
+            if expected_score < 1.0:
+                assert kept[0] is not memory
+
 
 @pytest.fixture()
 def retrieval_env(tmp_path, monkeypatch):

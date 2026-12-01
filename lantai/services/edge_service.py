@@ -1,6 +1,6 @@
 """记忆关系（边）service 层——从路由 handler 下沉"""
 
-from lantai.core.acl import viewer_of
+from lantai.core.acl import memory_is_visible
 from lantai.services.record_ops_service import STATUS_ACTIVE
 from lantai.storage.edges import (
     create_edge,
@@ -46,7 +46,7 @@ def add_edge(
     return {"edge_id": edge.id, "relation": edge.relation}
 
 
-def _edge_visible(e, principal, viewer: str) -> bool:
+def _edge_visible(e, principal) -> bool:
     """单条边的行级归属判定（票 `.scratch/readside-gaps/22`）。
 
     **按端点记忆判，不按边自身判**：实测真实库 76/76 条边 `user_id` 全 NULL
@@ -73,7 +73,9 @@ def _edge_visible(e, principal, viewer: str) -> bool:
             # 端点的边对非 admin 不再返回；admin/principal=None 面不受此滤）
             if mem.status != STATUS_ACTIVE:
                 return False
-            if (mem.user_id or None) not in (None, viewer):
+            if not memory_is_visible(
+                principal, user_id=mem.user_id, tenant_id=mem.tenant_id, lane=mem.lane
+            ):
                 return False
     return True
 
@@ -88,7 +90,7 @@ def _edge_to_dict(e) -> dict:
     }
 
 
-def _filter_visible_batch(edges, viewer: str) -> list:
+def _filter_visible_batch(edges, principal) -> list:
     """`_edge_visible` 的批量版：端点记忆一次查回，判定口径逐字相同。
 
     端点属主 `NULL` 或等于 viewer 才放行；两端有一个不可见（含端点记忆
@@ -102,26 +104,30 @@ def _filter_visible_batch(edges, viewer: str) -> list:
     if not edges:
         return []
     endpoint_ids = list({mid for e in edges for mid in (e.source_memory_id, e.target_memory_id)})
-    owners: dict[str, tuple[str | None, str]] = {}
+    owners: dict[str, tuple[str | None, str | None, str, str]] = {}
     with get_session() as s:
         for i in range(0, len(endpoint_ids), 400):
             chunk = endpoint_ids[i : i + 400]
             rows = s.exec(
-                select(MemoryItem.id, MemoryItem.user_id, MemoryItem.status).where(
-                    MemoryItem.id.in_(chunk)
-                )
+                select(
+                    MemoryItem.id,
+                    MemoryItem.user_id,
+                    MemoryItem.tenant_id,
+                    MemoryItem.lane,
+                    MemoryItem.status,
+                ).where(MemoryItem.id.in_(chunk))
             ).all()
-            for mid, uid, st in rows:
-                owners[mid] = (uid, st)
+            for mid, uid, tenant, lane, status in rows:
+                owners[mid] = (uid, tenant, lane, status)
 
     def _ok(mid: str) -> bool:
         if mid not in owners:
             return False
-        uid, st = owners[mid]
+        uid, tenant, lane, status = owners[mid]
         # 票 40：端点判活（同 _edge_visible——软态端点的边对非 admin 隐藏）
-        if st != STATUS_ACTIVE:
+        if status != STATUS_ACTIVE:
             return False
-        return (uid or None) in (None, viewer)
+        return memory_is_visible(principal, user_id=uid, tenant_id=tenant, lane=lane)
 
     return [e for e in edges if _ok(e.source_memory_id) and _ok(e.target_memory_id)]
 
@@ -145,7 +151,7 @@ def list_edges_batch(
         return result
     edges = get_edges_for_memories(ids, relation=relation)
     if principal is not None and not bool(getattr(principal, "is_admin", False)):
-        edges = _filter_visible_batch(edges, viewer_of(principal))
+        edges = _filter_visible_batch(edges, principal)
     for e in edges:
         d = _edge_to_dict(e)
         if e.source_memory_id in result:
@@ -168,8 +174,7 @@ def list_edges(memory_id: str, relation: str | None = None, principal=None) -> d
     """
     edges = get_edges(memory_id, relation=relation)
     if principal is not None and not bool(getattr(principal, "is_admin", False)):
-        viewer = viewer_of(principal)
-        edges = [e for e in edges if _edge_visible(e, principal, viewer)]
+        edges = [e for e in edges if _edge_visible(e, principal)]
     return {
         "edges": [
             {
@@ -196,7 +201,6 @@ def get_chain(memory_id: str, principal=None) -> dict:
         from lantai.models.tables import MemoryItem
         from lantai.storage.db import get_session
 
-        viewer = viewer_of(principal)
         visible = []
         with get_session() as s:
             for hop in chain:
@@ -207,12 +211,18 @@ def get_chain(memory_id: str, principal=None) -> dict:
                     if (
                         mem is None
                         or mem.status != STATUS_ACTIVE
-                        or (mem.user_id or None) not in (None, viewer)
+                        or not memory_is_visible(
+                            principal,
+                            user_id=mem.user_id,
+                            tenant_id=mem.tenant_id,
+                            lane=mem.lane,
+                        )
                     ):
                         ok = False
                         break
-                if ok:
-                    visible.append(hop)
+                if not ok:
+                    break
+                visible.append(hop)
         chain = visible
     return {"chain": chain}
 
@@ -230,14 +240,18 @@ def get_causal_chain(
         from lantai.models.tables import MemoryItem
         from lantai.storage.db import get_session
 
-        viewer = viewer_of(principal)
         with get_session() as s:
             root_mem = s.get(MemoryItem, memory_id)
             # 票 40 自审补口：根节点判活（撤回契约覆盖因果链起点）
             if (
                 root_mem is None
                 or root_mem.status != STATUS_ACTIVE
-                or (root_mem.user_id or None) not in (None, viewer)
+                or not memory_is_visible(
+                    principal,
+                    user_id=root_mem.user_id,
+                    tenant_id=root_mem.tenant_id,
+                    lane=root_mem.lane,
+                )
             ):
                 return {"chain": []}
 
@@ -246,7 +260,6 @@ def get_causal_chain(
         from lantai.models.tables import MemoryItem
         from lantai.storage.db import get_session
 
-        viewer = viewer_of(principal)
         visible = []
         with get_session() as s:
             for hop in chain:
@@ -257,7 +270,12 @@ def get_causal_chain(
                     if (
                         mem is None
                         or mem.status != STATUS_ACTIVE
-                        or (mem.user_id or None) not in (None, viewer)
+                        or not memory_is_visible(
+                            principal,
+                            user_id=mem.user_id,
+                            tenant_id=mem.tenant_id,
+                            lane=mem.lane,
+                        )
                     ):
                         ok = False
                         break

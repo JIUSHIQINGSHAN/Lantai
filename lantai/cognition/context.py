@@ -233,9 +233,8 @@ class CognitiveContext:
                         incoming = getattr(item, "incoming_ref", "")
                         rule = getattr(item, "rule_name", "") or getattr(item, "kind", "conflict")
                         full_desc = f"既有记忆ID: {mem_id} | 待裁决新说法: {incoming}"
-                        lines.append(
-                            f"- [未决冲突 ({rule}) 涉及: {mem_id}] {wrap_as_data(full_desc)}"
-                        )
+                        conflict_text = f"[未决冲突 ({rule}) 涉及: {mem_id}] {full_desc}"
+                        lines.append(f"- {wrap_as_data(conflict_text)}")
                     else:
                         lines.append(f"- {wrap_as_data(str(item))}")
             sections.append("\n".join(lines))
@@ -876,7 +875,10 @@ class CognitiveContextBuilder:
         DEFAULT 'active'，无 NULL 误杀面）。排序与七切面分流不动。
 
         admin/system 全权（不走本函数的归属半边）。
+        非管理员同时受 tenant 与 lane 约束；NULL 租户保留历史兼容，空分区授权
+        表示没有可读分区。过滤在排序、切面、冲突和追问生成之前统一生效。
         """
+        from lantai.core.acl import active_bindings, allowed_lanes
         from lantai.services.work_item_service import _viewer_of
 
         stmt = select(MemoryItem).where(
@@ -887,7 +889,24 @@ class CognitiveContextBuilder:
         if principal is not None and bool(getattr(principal, "is_admin", False)):
             return stmt
         viewer = _viewer_of(principal)
-        return stmt.where((MemoryItem.user_id == viewer) | (MemoryItem.user_id.is_(None)))
+        stmt = stmt.where((MemoryItem.user_id == viewer) | (MemoryItem.user_id.is_(None)))
+        tenant = getattr(principal, "tenant_id", None)
+        if tenant:
+            stmt = stmt.where(
+                (MemoryItem.tenant_id == tenant)
+                | MemoryItem.tenant_id.is_(None)
+                | (MemoryItem.tenant_id == "")
+            )
+        lanes = getattr(principal, "allowed_lanes", None)
+        agent_id = getattr(principal, "agent_id", None)
+        if agent_id and active_bindings():
+            bound_lanes = allowed_lanes(agent_id) or []
+            lanes = (
+                bound_lanes if lanes is None else [lane for lane in lanes if lane in bound_lanes]
+            )
+        if lanes is not None:
+            stmt = stmt.where(MemoryItem.lane.in_(lanes))
+        return stmt
 
     @staticmethod
     def _task_relevance(content: str, task: str, task_words: set[str] | None = None) -> float:

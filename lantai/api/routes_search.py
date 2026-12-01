@@ -128,7 +128,7 @@ def search_graph_expand(req: GraphExpandReq, ctx: Principal = Depends(get_curren
     """
     from lantai.retrieval.graph_retriever import graph_augmented_search
 
-    return graph_augmented_search(
+    result = graph_augmented_search(
         query=req.query,
         top_k=req.top_k,
         max_hops=req.max_hops,
@@ -137,6 +137,10 @@ def search_graph_expand(req: GraphExpandReq, ctx: Principal = Depends(get_curren
         allowed_lanes=ctx.allowed_lanes,
         principal=ctx,
     )
+    result["primary_results"] = filter_results_by_lanes(
+        result["primary_results"], ctx.allowed_lanes
+    )
+    return result
 
 
 def _try_log(

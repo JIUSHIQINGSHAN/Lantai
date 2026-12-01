@@ -203,52 +203,47 @@ def retract_memory(
     """撤回（削）：主张停止使用，全检索面禁用；行保留供审计；不可自动复活。幂等。"""
 
     def _run(s: Session) -> dict:
-        item = s.get(MemoryItem, memory_id)
-        if item is None:
-            return dict(_NOT_FOUND)
-        if item.status == STATUS_RETRACTED:
-            # 幂等重入：不假设首次撤回的索引同步结果，只认状态（如实，不造假 True）
-            return {"ok": True, "already_retracted": True, "warnings": []}
-        candidate_before = item.model_dump(mode="json") if item.status == "candidate" else None
         warnings: list[str] = []
-        fts_removed, fts_warn = _sync_fts(s, memory_id, None)
-        warnings.extend(fts_warn)
-        vector_removed = sync_vector_delete(memory_id)
-        if not vector_removed:
-            warnings.append("vector delete failed; SQL status filter remains authoritative")
-        item.status = STATUS_RETRACTED
-        item.updated_at = utcnow()
-        if candidate_before is not None:
-            # Preserve the origin even for pending candidates with no prior review
-            # provenance. Otherwise retract -> unretract would manufacture knowledge.
-            from lantai.models.tables import MemoryCheckpoint
-
-            item.version += 1
-            s.add(
-                MemoryCheckpoint(
-                    id=new_id("ckpt"),
-                    memory_id=item.id,
-                    version=item.version,
-                    before=candidate_before,
-                    after=item.model_dump(mode="json"),
-                    trigger="candidate_retract",
-                )
-            )
-
-        # 完璧（ADR-0057）：撤回来源记忆时，联动撤回挂在该记忆下的所有 FactAtomic
         try:
             from lantai.models.tables import FactAtomic, FactEntity
 
+            item = s.get(MemoryItem, memory_id)
+            if item is None:
+                return dict(_NOT_FOUND)
+            already_retracted = item.status == STATUS_RETRACTED
+            candidate_before = item.model_dump(mode="json") if item.status == "candidate" else None
+            now = utcnow()
+            if not already_retracted:
+                item.status = STATUS_RETRACTED
+                item.updated_at = now
+                if candidate_before is not None:
+                    # Retain candidate origin so unretract cannot manufacture knowledge.
+                    from lantai.models.tables import MemoryCheckpoint
+
+                    item.version += 1
+                    s.add(
+                        MemoryCheckpoint(
+                            id=new_id("ckpt"),
+                            memory_id=item.id,
+                            version=item.version,
+                            before=candidate_before,
+                            after=item.model_dump(mode="json"),
+                            trigger="candidate_retract",
+                        )
+                    )
+
+            # Re-entry repairs older partial cascades, including zero-confidence
+            # facts whose entity projections were never removed.
             linked_facts = s.exec(
                 select(FactAtomic).where(FactAtomic.source_memory_id == memory_id)
             ).all()
             for lf in linked_facts:
-                if lf.confidence > 0.0:
-                    ents = s.exec(select(FactEntity).where(FactEntity.fact_id == lf.id)).all()
+                ents = s.exec(select(FactEntity).where(FactEntity.fact_id == lf.id)).all()
+                if lf.confidence > 0.0 or lf.valid_to is None or ents:
                     for e in ents:
                         s.delete(e)
                     lf.confidence = 0.0
-                    lf.valid_to = iso_utc(utcnow())
+                    lf.valid_to = iso_utc(now)
                     s.add(lf)
                     audit_event(
                         s,
@@ -258,25 +253,43 @@ def retract_memory(
                         reason=f"wanbi:cascade_retract_from_memory:{reason}",
                         content=lf.statement,
                     )
-        except Exception as exc:
-            logger.warning("联动撤回完璧原子事实异常: %s", exc)
 
-        audit_event(
-            s,
-            memory_id=memory_id,
-            action="retract",
-            actor=actor,
-            reason=reason,
-            content=item.content,
-            version_at=item.version,
-        )
-        s.commit()
-        return {
+            if not already_retracted:
+                audit_event(
+                    s,
+                    memory_id=memory_id,
+                    action="retract",
+                    actor=actor,
+                    reason=reason,
+                    content=item.content,
+                    version_at=item.version,
+                )
+            fts_removed, fts_warn = _sync_fts(s, memory_id, None)
+            warnings.extend(fts_warn)
+            s.commit()
+        except Exception:
+            s.rollback()
+            logger.exception("memory retraction rolled back; retry is safe")
+            return {
+                "ok": False,
+                "error": "memory retraction failed; retry the operation",
+                "retryable": True,
+            }
+
+        # External storage cannot roll back with SQL. Only remove its entry once
+        # the authoritative state and every SQL cascade have committed.
+        vector_removed = sync_vector_delete(memory_id)
+        if not vector_removed:
+            warnings.append("vector delete failed; SQL status filter remains authoritative")
+        result = {
             "ok": True,
             "fts_removed": fts_removed,
             "vector_removed": vector_removed,
             "warnings": warnings,
         }
+        if already_retracted:
+            result["already_retracted"] = True
+        return result
 
     if session is not None:
         return _run(session)
