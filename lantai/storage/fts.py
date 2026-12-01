@@ -102,18 +102,21 @@ def _tenant_filter_clause(principal) -> tuple[str, str] | None:
     return " AND (m.tenant_id = ? OR m.tenant_id IS NULL)", tenant_id
 
 
-def _federation_filter_clause(principal) -> tuple[str, str | None] | None:
-    """Restrict assigned rows to the caller's federation; keep legacy NULL rows visible."""
-    if (
-        principal is None
-        or _is_system_viewer(principal)
-        or bool(getattr(principal, "is_admin", False))
-    ):
+def _federation_filter_clause(principal) -> tuple[str, tuple[str, ...]] | None:
+    """联邦绑定行要求完整三元归属；NULL 联邦旧行继续沿用原归属过滤。"""
+    if _is_system_viewer(principal) or bool(getattr(principal, "is_admin", False)):
         return None
     federation_id = getattr(principal, "federation_id", None)
-    if federation_id:
-        return " AND (m.federation_id = ? OR m.federation_id IS NULL)", federation_id
-    return " AND m.federation_id IS NULL", None
+    tenant_id = getattr(principal, "tenant_id", None)
+    user_id = getattr(principal, "user_id", None)
+    if federation_id and tenant_id and user_id:
+        return (
+            " AND (m.federation_id IS NULL OR "
+            "(m.federation_id = ? AND m.tenant_id = ? AND m.user_id = ?))",
+            (federation_id, tenant_id, user_id),
+        )
+    # None 主体仍可检索旧行，但不能借旧行的宽容规则读取绑定联邦的记录。
+    return " AND m.federation_id IS NULL", ()
 
 
 def init_fts(conn: sqlite3.Connection) -> bool:
@@ -352,6 +355,10 @@ def search_fts(
         if domain and domain != "all":
             sql += " AND m.domain = ?"
             params.append(domain)
+        federation = _federation_filter_clause(principal)
+        if federation is not None:
+            sql += federation[0]
+            params.extend(federation[1])
         if (
             principal is not None
             and not _is_system_viewer(principal)
@@ -363,11 +370,6 @@ def search_fts(
             if tenant is not None:
                 sql += tenant[0]
                 params.append(tenant[1])
-            federation = _federation_filter_clause(principal)
-            if federation is not None:
-                sql += federation[0]
-                if federation[1] is not None:
-                    params.append(federation[1])
             # 同袍（ADR-0058）：Agent 私有隔离与公共知识殿堂放行
             if getattr(principal, "agent_id", None):
                 sql += (
@@ -420,6 +422,10 @@ def search_fts_bm25(
         if domain and domain != "all":
             sql += " AND m.domain = ?"
             params.append(domain)
+        federation = _federation_filter_clause(principal)
+        if federation is not None:
+            sql += federation[0]
+            params.extend(federation[1])
         if (
             principal is not None
             and not _is_system_viewer(principal)
@@ -432,11 +438,6 @@ def search_fts_bm25(
             if tenant is not None:
                 sql += tenant[0]
                 params.append(tenant[1])
-            federation = _federation_filter_clause(principal)
-            if federation is not None:
-                sql += federation[0]
-                if federation[1] is not None:
-                    params.append(federation[1])
             # 同袍（ADR-0058）：Agent 私有隔离与公共知识殿堂放行
             if getattr(principal, "agent_id", None):
                 sql += (

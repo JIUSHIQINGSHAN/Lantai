@@ -1942,6 +1942,7 @@ def handle_qijuzhu_chronicle(params: dict) -> dict:
     days = _int_param(params, "days", 1, 1, 30)
     detail_level = params.get("detail_level", "summary")
     limit = _int_param(params, "limit", 50, 1, 200)
+    cluster_gap_minutes = _int_param(params, "cluster_gap_minutes", 180, 1, 1440)
     if date_str is not None:
         # 票 66：裸 strptime 的「time data does not match」调用方无从自查，
         # 格式错带格式指引拒绝（宁 miss 不脏写）。
@@ -1959,6 +1960,7 @@ def handle_qijuzhu_chronicle(params: dict) -> dict:
         res = get_timeline_service(
             days=days,
             limit=limit,
+            cluster_gap_minutes=cluster_gap_minutes,
             principal=_principal_from_params(params),
         )
         # 票 27 病灶 3：date/detail_level 仅单日分支消费，多日时间线分支此前
@@ -1981,11 +1983,18 @@ def handle_qijuzhu_chronicle(params: dict) -> dict:
                     + " 仅单日查询（days=1）生效，多日时间线分支不消费"
                 )
         return res
-    return get_daily_chronicle_service(
+    res = get_daily_chronicle_service(
         date_str=date_str,
         detail_level=detail_level,
         principal=_principal_from_params(params),
     )
+    if "cluster_gap_minutes" in params and isinstance(res, dict):
+        warnings = res.setdefault("warnings", [])
+        if isinstance(warnings, list):
+            warnings.append(
+                "参数未适用：cluster_gap_minutes 仅多日查询（days>1）生效，单日纪事分支不消费"
+            )
+    return res
 
 
 def handle_famen_skill(params: dict) -> dict:
@@ -3780,6 +3789,11 @@ TOOLS = {
                     "type": "integer",
                     "description": "滑动时间轴最大返回条目数",
                     "default": 50,
+                },
+                "cluster_gap_minutes": {
+                    "type": "integer",
+                    "description": "同一事件聚类的最大邻近间隔（分钟）[1, 1440]，仅 days>1 时间轴分支生效",
+                    "default": 180,
                 },
                 "user_id": {"type": "string", "description": "操作租户/用户 ID"},
             },

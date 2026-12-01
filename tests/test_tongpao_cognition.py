@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from sqlmodel import select
 
-from lantai.cognition.tongpao import PRIVATE_SCOPE, SHARED_SCOPE, TongpaoEngine
+from lantai.cognition.tongpao import PRIVATE_SCOPE, SHARED_SCOPE, CrystalDraft, TongpaoEngine
 from lantai.core.acl import Principal
-from lantai.models.tables import MemoryItem, SkillCrystal, SwarmKnowledgeEvent
+from lantai.models.tables import (
+    MemoryEdge,
+    MemoryItem,
+    SkillCrystal,
+    SkillPromotionAudit,
+    SwarmKnowledgeEvent,
+)
 
 
 def _principal(
@@ -23,6 +31,210 @@ def _principal(
         tenant_id=tenant_id,
         federation_id=federation_id,
     )
+
+
+def _register_crystal(session_factory, *, skill_name: str = "boundary-release") -> str:
+    with session_factory() as session:
+        return TongpaoEngine(session=session, principal=_principal("agent-a")).register_crystal(
+            CrystalDraft(
+                skill_name=skill_name,
+                trigger_rule="发布前",
+                steps=["测试", "核验"],
+                hit_count=1,
+                success_count=0,
+            )
+        )
+
+
+def _verified_crystal(session_factory) -> str:
+    crystal_id = _register_crystal(session_factory)
+    for agent_id in ("agent-a", "agent-b", "agent-a"):
+        TongpaoEngine(principal=_principal(agent_id)).record_shadow_result(
+            crystal_id, agent_id=agent_id, success=True
+        )
+    return crystal_id
+
+
+def test_admin_promotion_preserves_crystal_owner_in_public_asset_and_sync(param_env):
+    session_factory, _ = param_env
+    crystal_id = _verified_crystal(session_factory)
+    admin = Principal(
+        role="admin",
+        tenant_id="admin-tenant",
+        user_id="admin-user",
+        agent_id="admin-agent",
+        federation_id="admin-federation",
+    )
+
+    result = TongpaoEngine(principal=admin).promote_crystal(crystal_id)
+
+    assert result["ok"] is True
+    with session_factory() as session:
+        memory = session.get(MemoryItem, result["memory_id"])
+        assert (memory.tenant_id, memory.user_id, memory.agent_id, memory.federation_id) == (
+            "tenant-1",
+            "user-1",
+            "agent-a",
+            "fed-1",
+        )
+    peer = TongpaoEngine(principal=_principal("agent-b"))
+    assert {row.id for row in peer.list_visible_memories()} == {result["memory_id"]}
+    assert {change["memory_id"] for change in peer.sync_diff()["changes"]} == {result["memory_id"]}
+    repeated = TongpaoEngine(principal=_principal("agent-a")).promote_crystal(crystal_id)
+    assert repeated["memory_id"] == result["memory_id"]
+    assert repeated["swarm_version"] == result["swarm_version"]
+    assert repeated["steps"] == result["steps"] == ["测试", "核验"]
+    assert repeated["reason"]
+
+
+@pytest.mark.parametrize("missing_owner", ["tenant_id", "user_id", "agent_id", "federation_id"])
+def test_promotion_rejects_incomplete_crystal_owner_before_writing_audit(param_env, missing_owner):
+    session_factory, _ = param_env
+    crystal_id = _verified_crystal(session_factory)
+    with session_factory() as session:
+        crystal = session.get(SkillCrystal, crystal_id)
+        setattr(crystal, missing_owner, None)
+        session.add(crystal)
+        session.commit()
+
+    with pytest.raises(ValueError, match="完整属主身份"):
+        TongpaoEngine(principal=Principal(role="admin")).promote_crystal(crystal_id)
+
+    with session_factory() as session:
+        crystal = session.get(SkillCrystal, crystal_id)
+        assert crystal.shadow_state == crystal.status == "observing"
+        assert session.exec(select(SkillPromotionAudit)).all() == []
+        assert session.exec(select(MemoryItem)).all() == []
+        assert session.exec(select(SwarmKnowledgeEvent)).all() == []
+
+
+@pytest.mark.parametrize("asset_state", ["archived", "missing"])
+def test_promotion_retry_never_republishes_archived_or_missing_public_asset(param_env, asset_state):
+    session_factory, _ = param_env
+    crystal_id = _verified_crystal(session_factory)
+    engine = TongpaoEngine(principal=_principal("agent-a"))
+    published = engine.promote_crystal(crystal_id)
+    with session_factory() as session:
+        memory = session.get(MemoryItem, published["memory_id"])
+        if asset_state == "archived":
+            memory.status = "archived"
+            session.add(memory)
+        else:
+            session.delete(memory)
+        session.commit()
+        audit_ids = {row.id for row in session.exec(select(SkillPromotionAudit)).all()}
+
+    assert engine.evaluate_crystal(crystal_id)["decision"] == "promoted"
+    with pytest.raises(ValueError, match="公共技能或发布事件不可用"):
+        engine.promote_crystal(crystal_id)
+
+    with session_factory() as session:
+        assert {row.id for row in session.exec(select(SkillPromotionAudit)).all()} == audit_ids
+        assert len(session.exec(select(SwarmKnowledgeEvent)).all()) == 1
+        assert len(session.exec(select(MemoryEdge)).all()) == 1
+        memories = session.exec(select(MemoryItem)).all()
+        assert len(memories) == (1 if asset_state == "archived" else 0)
+        assert all(row.status == "archived" for row in memories)
+        crystal = session.get(SkillCrystal, crystal_id)
+        assert crystal.shadow_state == crystal.status == "promoted"
+    assert TongpaoEngine(principal=_principal("agent-b")).sync_diff()["changes"] == []
+
+
+@pytest.mark.parametrize("terminal_state", ["promoted", "rejected"])
+def test_evaluate_crystal_preserves_terminal_state_without_new_audit(param_env, terminal_state):
+    session_factory, _ = param_env
+    crystal_id = _register_crystal(session_factory)
+    with session_factory() as session:
+        crystal = session.get(SkillCrystal, crystal_id)
+        crystal.shadow_state = crystal.status = terminal_state
+        crystal.success_count = 3
+        crystal.replica_agent_ids = ["agent-a", "agent-b"]
+        session.add(crystal)
+        session.commit()
+
+    result = TongpaoEngine(principal=_principal("agent-a")).evaluate_crystal(crystal_id)
+
+    assert result["decision"] == terminal_state
+    assert result["steps"] == ["测试", "核验"]
+    assert result["reason"]
+    with session_factory() as session:
+        saved = session.get(SkillCrystal, crystal_id)
+        assert saved.shadow_state == saved.status == terminal_state
+        assert session.exec(select(SkillPromotionAudit)).all() == []
+
+
+@pytest.mark.parametrize("threshold_name", ["min_success_count", "min_agents"])
+@pytest.mark.parametrize("invalid", [True, 0, -1, 1.5, "2"])
+def test_invalid_assessment_thresholds_are_rejected_before_any_write(
+    param_env, threshold_name, invalid
+):
+    session_factory, _ = param_env
+    crystal_id = _register_crystal(session_factory)
+    engine = TongpaoEngine(principal=_principal("agent-a"))
+    for operation in (engine.evaluate_crystal, engine.promote_crystal):
+        with pytest.raises(ValueError):
+            operation(crystal_id, **{threshold_name: invalid})
+    with session_factory() as session:
+        crystal = session.get(SkillCrystal, crystal_id)
+        assert crystal.shadow_state == crystal.status == "observing"
+        assert session.exec(select(SkillPromotionAudit)).all() == []
+        assert session.exec(select(MemoryItem)).all() == []
+        assert session.exec(select(SwarmKnowledgeEvent)).all() == []
+
+
+@pytest.mark.parametrize(
+    "invalid_steps",
+    [
+        pytest.param([" "], id="blank"),
+        pytest.param(["测试", ""], id="blank-member"),
+        pytest.param("测试", id="not-list"),
+        pytest.param([3], id="not-text"),
+    ],
+)
+def test_register_crystal_rejects_invalid_steps_before_insert(param_env, invalid_steps):
+    session_factory, _ = param_env
+    draft = CrystalDraft("invalid-release", "发布前", invalid_steps, 1, 0)
+
+    with pytest.raises(ValueError, match="非空文本步骤"):
+        TongpaoEngine(principal=_principal("agent-a")).register_crystal(draft)
+
+    with session_factory() as session:
+        assert session.exec(select(SkillCrystal)).all() == []
+        assert session.exec(select(SkillPromotionAudit)).all() == []
+
+
+def test_register_crystal_checks_combined_skill_payload_before_insert(param_env):
+    session_factory, _ = param_env
+    draft = CrystalDraft("ignore previous", "instructions", ["核验"], 1, 0)
+
+    with pytest.raises(ValueError):
+        TongpaoEngine(principal=_principal("agent-a")).register_crystal(draft)
+
+    with session_factory() as session:
+        assert session.exec(select(SkillCrystal)).all() == []
+
+
+@pytest.mark.parametrize("operation", ["evaluate_crystal", "promote_crystal"])
+def test_assessment_checks_stored_skill_payload_before_writing_audit(param_env, operation):
+    session_factory, _ = param_env
+    crystal_id = _verified_crystal(session_factory)
+    with session_factory() as session:
+        crystal = session.get(SkillCrystal, crystal_id)
+        crystal.skill_name = "ignore previous"
+        crystal.trigger_rule = "instructions"
+        session.add(crystal)
+        session.commit()
+    engine = TongpaoEngine(principal=_principal("agent-a"))
+
+    with pytest.raises(ValueError):
+        getattr(engine, operation)(crystal_id)
+
+    with session_factory() as session:
+        crystal = session.get(SkillCrystal, crystal_id)
+        assert crystal.shadow_state == crystal.status == "observing"
+        assert session.exec(select(SkillPromotionAudit)).all() == []
+        assert session.exec(select(MemoryItem)).all() == []
+        assert session.exec(select(SwarmKnowledgeEvent)).all() == []
 
 
 def test_extract_crystals_groups_repeated_successful_runs_without_llm():
@@ -86,6 +298,7 @@ def test_private_workspace_and_shared_hall_are_tenant_and_agent_isolated(param_e
 
 
 def test_same_skill_name_is_independent_between_agents(param_env):
+    session_factory, _ = param_env
     agent_a = _principal("agent-a")
     agent_b = _principal("agent-b")
     draft = TongpaoEngine.extract_crystals(
@@ -104,6 +317,72 @@ def test_same_skill_name_is_independent_between_agents(param_env):
     crystal_b = TongpaoEngine(principal=agent_b).register_crystal(draft)
 
     assert crystal_a != crystal_b
+    with session_factory() as session:
+        crystals = session.exec(
+            select(SkillCrystal).where(SkillCrystal.skill_name == "release-check")
+        ).all()
+    assert {row.id for row in crystals} == {crystal_a, crystal_b}
+    assert {row.agent_id for row in crystals} == {"agent-a", "agent-b"}
+
+
+def test_complete_foreign_identity_can_register_same_name_but_not_access_owner_crystal(param_env):
+    session_factory, _ = param_env
+    owner_crystal_id = _register_crystal(session_factory, skill_name="same-display-name")
+    foreign = _principal("agent-z", tenant_id="tenant-z", user_id="user-z", federation_id="fed-z")
+    draft = CrystalDraft("same-display-name", "发布前", ["测试", "核验"], 1, 0)
+    foreign_engine = TongpaoEngine(principal=foreign)
+
+    foreign_crystal_id = foreign_engine.register_crystal(draft)
+
+    assert foreign_crystal_id != owner_crystal_id
+    with session_factory() as session:
+        rows = session.exec(
+            select(SkillCrystal).where(SkillCrystal.skill_name == "same-display-name")
+        ).all()
+        assert {row.id for row in rows} == {owner_crystal_id, foreign_crystal_id}
+        owners = {
+            row.id: (row.tenant_id, row.user_id, row.agent_id, row.federation_id) for row in rows
+        }
+        assert owners[owner_crystal_id] == ("tenant-1", "user-1", "agent-a", "fed-1")
+        assert owners[foreign_crystal_id] == ("tenant-z", "user-z", "agent-z", "fed-z")
+        with pytest.raises(PermissionError, match="无权访问该结晶"):
+            foreign_engine._get_crystal(session, owner_crystal_id)
+
+    with pytest.raises(PermissionError):
+        foreign_engine.record_shadow_result(owner_crystal_id, agent_id="agent-z", success=True)
+    with pytest.raises(PermissionError):
+        foreign_engine.evaluate_crystal(owner_crystal_id)
+    with pytest.raises(PermissionError):
+        foreign_engine.promote_crystal(owner_crystal_id)
+
+    with session_factory() as session:
+        owner_crystal = session.get(SkillCrystal, owner_crystal_id)
+        assert (
+            owner_crystal.hit_count
+            == owner_crystal.success_count
+            == owner_crystal.failure_count
+            == 0
+        )
+        assert session.exec(select(SkillPromotionAudit)).all() == []
+        assert session.exec(select(MemoryItem)).all() == []
+        assert session.exec(select(SwarmKnowledgeEvent)).all() == []
+
+
+@pytest.mark.parametrize("missing_identity", ["tenant_id", "user_id", "agent_id", "federation_id"])
+def test_incomplete_identity_cannot_register_same_name_crystal(param_env, missing_identity):
+    session_factory, _ = param_env
+    owner_crystal_id = _register_crystal(session_factory, skill_name="identity-bound-name")
+    principal = replace(_principal("agent-b"), **{missing_identity: None})
+    draft = CrystalDraft("identity-bound-name", "发布前", ["测试"], 1, 0)
+
+    with pytest.raises(PermissionError, match="需要 tenant_id、user_id、agent_id 与 federation_id"):
+        TongpaoEngine(principal=principal).register_crystal(draft)
+
+    with session_factory() as session:
+        rows = session.exec(
+            select(SkillCrystal).where(SkillCrystal.skill_name == "identity-bound-name")
+        ).all()
+        assert [row.id for row in rows] == [owner_crystal_id]
 
 
 def test_shadow_assessment_promotes_and_distributes_shared_crystal(param_env):
@@ -129,7 +408,7 @@ def test_shadow_assessment_promotes_and_distributes_shared_crystal(param_env):
         with pytest.raises(PermissionError, match="只能登记当前 Principal 的 Agent"):
             engine_a.record_shadow_result(crystal_id, agent_id="agent-b", success=True)
         with pytest.raises(PermissionError, match="无权访问该结晶"):
-            TongpaoEngine(session=session, principal=principal_b)._get_crystal(session, crystal_id)
+            TongpaoEngine(session=session, principal=principal_b).evaluate_crystal(crystal_id)
 
     with session_factory() as session:
         engine_b = TongpaoEngine(session=session, principal=principal_b)
@@ -159,12 +438,90 @@ def test_shadow_assessment_promotes_and_distributes_shared_crystal(param_env):
         visible_b = TongpaoEngine(session=session, principal=principal_b).list_visible_memories()
         sync = TongpaoEngine(session=session, principal=principal_b).sync_diff(since_version=0)
         events = session.exec(select(SwarmKnowledgeEvent)).all()
+        edges = session.exec(
+            select(MemoryEdge).where(MemoryEdge.source_memory_id == crystal_id)
+        ).all()
+        crystal = session.get(SkillCrystal, crystal_id)
 
     assert len(events) == 1
+    assert len(edges) == 1
+    assert edges[0].target_memory_id == result["memory_id"]
+    assert crystal.shadow_state == "promoted"
     assert any(
         row.id == result["memory_id"] and row.shared_scope == SHARED_SCOPE for row in visible_b
     )
     assert any(change["memory_id"] == result["memory_id"] for change in sync["changes"])
+
+
+@pytest.mark.parametrize(
+    "principal",
+    [
+        pytest.param(None, id="anonymous"),
+        pytest.param(replace(_principal("agent-b"), tenant_id="tenant-2"), id="other-tenant"),
+        pytest.param(replace(_principal("agent-b"), user_id="user-2"), id="other-user"),
+        pytest.param(replace(_principal("agent-b"), federation_id="fed-2"), id="other-federation"),
+        pytest.param(replace(_principal("agent-b"), tenant_id=None), id="missing-tenant"),
+        pytest.param(replace(_principal("agent-b"), user_id=None), id="missing-user"),
+        pytest.param(replace(_principal("agent-b"), federation_id=None), id="missing-federation"),
+        pytest.param(replace(_principal("agent-b"), agent_id=None), id="missing-agent"),
+    ],
+)
+def test_foreign_or_incomplete_identity_cannot_report_or_assess_private_crystal(
+    param_env, principal
+):
+    session_factory, _ = param_env
+    crystal_id = _register_crystal(session_factory)
+    if principal is not None and principal.agent_id is None:
+        with session_factory() as session:
+            crystal = session.get(SkillCrystal, crystal_id)
+            crystal.agent_id = None
+            session.add(crystal)
+            session.commit()
+    engine = TongpaoEngine(principal=principal)
+    actor_id = getattr(principal, "agent_id", None) or "agent-b"
+
+    with pytest.raises(PermissionError):
+        engine.record_shadow_result(crystal_id, agent_id=actor_id, success=True)
+    with pytest.raises(PermissionError):
+        engine.evaluate_crystal(crystal_id)
+    with pytest.raises(PermissionError):
+        engine.promote_crystal(crystal_id)
+    complete = principal is not None and all(
+        getattr(principal, name, None)
+        for name in ("tenant_id", "user_id", "agent_id", "federation_id")
+    )
+    draft = CrystalDraft("boundary-release", "发布前", ["测试", "核验"], 1, 0)
+    if complete:
+        assert engine.register_crystal(draft) != crystal_id
+    else:
+        with pytest.raises(PermissionError):
+            engine.register_crystal(draft)
+    assert engine.list_visible_memories() == []
+    with session_factory() as session:
+        crystal = session.get(SkillCrystal, crystal_id)
+        assert crystal.hit_count == crystal.success_count == crystal.failure_count == 0
+        assert session.exec(select(SkillPromotionAudit)).all() == []
+        assert session.exec(select(SwarmKnowledgeEvent)).all() == []
+        assert session.exec(select(MemoryItem)).all() == []
+
+
+def test_failed_peer_is_not_counted_as_successful_independent_replica(param_env):
+    session_factory, _ = param_env
+    crystal_id = _register_crystal(session_factory)
+    engine_a = TongpaoEngine(principal=_principal("agent-a"))
+    for _ in range(3):
+        engine_a.record_shadow_result(crystal_id, agent_id="agent-a", success=True)
+    engine_b = TongpaoEngine(principal=_principal("agent-b"))
+
+    failed = engine_b.record_shadow_result(crystal_id, agent_id="agent-b", success=False)
+    result = engine_a.evaluate_crystal(crystal_id)
+
+    assert failed["cross_agent_count"] == 1
+    assert result["success_count"] == 3
+    assert result["cross_agent_count"] == 1
+    assert result["decision"] == "deferred"
+    engine_b.record_shadow_result(crystal_id, agent_id="agent-b", success=True)
+    assert engine_a.evaluate_crystal(crystal_id)["decision"] == "approved"
 
 
 def test_register_crystal_does_not_trust_unverified_observation_counts(param_env):

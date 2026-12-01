@@ -343,6 +343,479 @@ def test_shiyi_remedy_preserves_federation_isolation(param_env):
     assert result_ids == {"mem_shiyi_fed_a", "mem_shiyi_legacy_shared"}
 
 
+@pytest.mark.parametrize("recall_name", ["search_fts", "search_fts_bm25"])
+def test_direct_fts_none_principal_excludes_bound_federations(param_env, recall_name):
+    """无身份直调只保留旧行的不过滤契约，不能继承联邦成员权限。"""
+    from lantai.storage import fts
+
+    session_factory, _ = param_env
+    with session_factory() as session:
+        for memory_id, federation_id, shared_scope in [
+            ("bound_shared", "fed-a", "swarm_shared"),
+            ("bound_private", "fed-a", "private"),
+            ("legacy_shared", None, "swarm_shared"),
+            ("legacy_private", None, "private"),
+        ]:
+            row = MemoryItem(
+                id=memory_id,
+                content="联邦检索隔离验真规约",
+                user_id="user-1",
+                tenant_id="tenant-1",
+                agent_id="agent-a",
+                federation_id=federation_id,
+                shared_scope=shared_scope,
+                lane="rule",
+            )
+            session.add(row)
+            session.flush()
+            fts.sync_fts(session, row.id, row.content)
+        session.commit()
+        results = getattr(fts, recall_name)(
+            session.connection().connection.driver_connection,
+            "检索隔离验真规约",
+            principal=None,
+        )
+        ids = {result[0] if isinstance(result, tuple) else result for result in results}
+        assert ids == {"legacy_shared", "legacy_private"}
+
+
+@pytest.mark.parametrize(
+    "recall_name",
+    ["hybrid_vector", "hybrid_keyword", "hybrid_like", "search_fts", "search_fts_bm25"],
+)
+@pytest.mark.parametrize(
+    "identity, expected_ids",
+    [
+        pytest.param(
+            ("tenant-1", "user-1", "agent-a", "fed-a"),
+            {"bound_shared", "bound_private", "legacy_shared", "legacy_private"},
+            id="member",
+        ),
+        pytest.param(
+            ("tenant-1", "user-1", "agent-b", "fed-a"),
+            {"bound_shared", "bound_peer_private", "legacy_shared", "legacy_peer_private"},
+            id="peer-member",
+        ),
+        pytest.param(
+            ("tenant-1", "user-1", "agent-b", "fed-b"),
+            {"other_federation", "legacy_shared", "legacy_peer_private"},
+            id="other-federation",
+        ),
+        pytest.param(
+            ("tenant-1", "user-2", "agent-a", "fed-a"),
+            {"other_user"},
+            id="other-user",
+        ),
+        pytest.param(
+            ("tenant-2", "user-1", "agent-a", "fed-a"),
+            {"other_tenant"},
+            id="other-tenant",
+        ),
+        pytest.param(
+            ("tenant-1", "user-1", "agent-a", None),
+            {"legacy_shared", "legacy_private"},
+            id="no-federation",
+        ),
+        pytest.param(
+            (None, "user-1", "agent-a", "fed-a"),
+            {"legacy_shared", "legacy_private"},
+            id="missing-tenant",
+        ),
+        pytest.param(
+            ("", "user-1", "agent-a", "fed-a"),
+            {"legacy_shared", "legacy_private"},
+            id="empty-tenant",
+        ),
+        pytest.param(("tenant-1", None, "agent-a", "fed-a"), set(), id="missing-user"),
+        pytest.param(("tenant-1", "", "agent-a", "fed-a"), set(), id="empty-user"),
+        pytest.param(None, set(), id="none-principal"),
+    ],
+)
+def test_federation_recall_requires_matching_tenant_user_and_federation(
+    param_env, monkeypatch, recall_name, identity, expected_ids
+):
+    """绑定行严格核验三元归属；NULL 联邦旧行继续沿用原 Agent/属主契约。"""
+    from lantai.retrieval import hybrid as hybrid_module
+    from lantai.storage import fts
+
+    principal = (
+        None
+        if identity is None
+        else Principal(
+            tenant_id=identity[0],
+            user_id=identity[1],
+            agent_id=identity[2],
+            federation_id=identity[3],
+        )
+    )
+    seed_specs = [
+        ("bound_shared", "tenant-1", "user-1", "agent-a", "fed-a", "swarm_shared"),
+        ("bound_private", "tenant-1", "user-1", "agent-a", "fed-a", "private"),
+        ("bound_peer_private", "tenant-1", "user-1", "agent-b", "fed-a", "private"),
+        ("other_federation", "tenant-1", "user-1", "agent-b", "fed-b", "swarm_shared"),
+        ("other_user", "tenant-1", "user-2", "agent-a", "fed-a", "swarm_shared"),
+        ("other_tenant", "tenant-2", "user-1", "agent-a", "fed-a", "swarm_shared"),
+        ("bound_null_user", "tenant-1", None, "agent-a", "fed-a", "swarm_shared"),
+        ("bound_null_tenant", None, "user-1", "agent-a", "fed-a", "swarm_shared"),
+        ("bound_default_user", "tenant-1", "default", "agent-a", "fed-a", "swarm_shared"),
+        ("legacy_shared", "tenant-1", "user-1", "agent-a", None, "swarm_shared"),
+        ("legacy_private", "tenant-1", "user-1", "agent-a", None, "private"),
+        ("legacy_peer_private", "tenant-1", "user-1", "agent-b", None, "private"),
+        ("legacy_null", None, None, None, None, "private"),
+    ]
+    session_factory, _ = param_env
+    with session_factory() as session:
+        for memory_id, tenant_id, user_id, agent_id, federation_id, shared_scope in seed_specs:
+            row = MemoryItem(
+                id=memory_id,
+                content=f"联邦检索隔离验真规约 {memory_id}",
+                tenant_id=tenant_id,
+                user_id=user_id,
+                agent_id=agent_id,
+                federation_id=federation_id,
+                shared_scope=shared_scope,
+                lane="rule",
+                decay_score=1.0,
+            )
+            session.add(row)
+            session.flush()
+            fts.sync_fts(session, row.id, row.content)
+        session.commit()
+
+        if recall_name in ("search_fts", "search_fts_bm25"):
+            results = getattr(fts, recall_name)(
+                session.connection().connection.driver_connection,
+                "检索隔离验真规约",
+                top_k=50,
+                principal=principal,
+            )
+            ids = {result[0] if isinstance(result, tuple) else result for result in results}
+            if principal is None:
+                expected_ids = {"legacy_shared", "legacy_private", "legacy_peer_private"}
+        else:
+
+            class CandidateVectorStore:
+                def search(self, *_args, **_kwargs):
+                    # 故意提供所有跨域候选，验证真实 SQLite 回表的最终权限闸门。
+                    return [{"id": spec[0], "distance": 0.1} for spec in seed_specs]
+
+            def unavailable_embedding(_queries):
+                raise RuntimeError("force keyword fallback")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(hybrid_module, "get_vector_store", lambda: CandidateVectorStore())
+                if recall_name != "hybrid_vector":
+                    patch.setattr(hybrid_module, "embed", unavailable_embedding)
+                query = {
+                    "hybrid_vector": "向量候选专用探针",
+                    "hybrid_keyword": "检索隔离验真规约",
+                    "hybrid_like": "验真",
+                }[recall_name]
+                results, trace = hybrid_search(
+                    query,
+                    top_k=50,
+                    session=session,
+                    principal=principal,
+                    use_rerank=False,
+                    trace=True,
+                )
+            vector_step = next(step for step in trace if step["step"] == "vector_search")
+            assert vector_step["fallback"] is (recall_name != "hybrid_vector")
+            ids = {result["memory"]["id"] for result in results}
+
+        assert ids == expected_ids | {"legacy_null"}
+
+
+@pytest.mark.parametrize("remedy_branch", ["vector", "keyword_empty", "keyword_filtered"])
+def test_hybrid_shiyi_remedy_preserves_federation_boundary(param_env, monkeypatch, remedy_branch):
+    """真实补救引擎的早返回也必须经过 SQLite 联邦归属终闸。"""
+    from lantai.retrieval import hybrid as hybrid_module
+    from lantai.storage.fts import sync_fts
+
+    monkeypatch.setattr(hybrid_module.settings, "VERBATIM_IN_RECALL", False)
+    query = "联邦检索隔离实验"
+    principal = _agent_principal("agent-a", user_id="user-1", tenant_id="tenant-1")
+    session_factory, _ = param_env
+    with session_factory() as session:
+        for memory_id, federation_id, content, owner in [
+            (
+                "bound_remedy",
+                "fed-b",
+                "联邦记忆检索协议",
+                "user-1",
+            ),
+            ("legacy_remedy", None, "联邦记忆检索协议", "user-1"),
+            ("foreign_vector", None, "无关向量候选内容", "user-2"),
+        ]:
+            row = MemoryItem(
+                id=memory_id,
+                content=content,
+                user_id=owner,
+                tenant_id="tenant-1",
+                federation_id=federation_id,
+                shared_scope="swarm_shared",
+                lane="rule",
+                decay_score=1.0,
+            )
+            session.add(row)
+            session.flush()
+            sync_fts(session, row.id, row.content)
+        if remedy_branch == "keyword_filtered":
+            row = MemoryItem(
+                id="visible_verbatim",
+                content=query,
+                user_id="user-1",
+                tenant_id="tenant-1",
+                agent_id="agent-a",
+                memory_type="verbatim",
+                lane="rule",
+            )
+            session.add(row)
+            session.flush()
+            sync_fts(session, row.id, row.content)
+        session.commit()
+
+        class CandidateVectorStore:
+            def search(self, *_args, **_kwargs):
+                return [{"id": "foreign_vector", "distance": 0.1}]
+
+        def unavailable_embedding(_queries):
+            raise RuntimeError("force keyword fallback")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(hybrid_module, "get_vector_store", lambda: CandidateVectorStore())
+            if remedy_branch != "vector":
+                patch.setattr(hybrid_module, "embed", unavailable_embedding)
+            results, trace = hybrid_search(
+                query,
+                session=session,
+                principal=principal,
+                use_rerank=False,
+                trace=True,
+                enable_shiyi=True,
+            )
+        expected_step = {
+            "vector": "shiyi_remedy",
+            "keyword_empty": "shiyi_remedy_keyword",
+            "keyword_filtered": "shiyi_remedy_keyword_filter",
+        }[remedy_branch]
+        assert expected_step in {step["step"] for step in trace}
+        assert {result["memory"]["id"] for result in results} == {"legacy_remedy"}
+
+
+@pytest.mark.parametrize("remedy_branch", ["direct", "vector", "keyword_empty", "keyword_filtered"])
+@pytest.mark.parametrize(
+    "visible_agent, visible_scope, visible_federation",
+    [
+        ("agent-a", "private", "fed-a"),
+        ("agent-b", "swarm_shared", "fed-a"),
+        (None, "private", None),
+    ],
+)
+def test_shiyi_agent_private_filter_precedes_result_limit(
+    param_env, monkeypatch, remedy_branch, visible_agent, visible_scope, visible_federation
+):
+    """其他 Agent 的私有候选不得泄露或挤占可见补救结果的名额。"""
+    from lantai.cognition.shiyi import ShiyiEngine
+    from lantai.retrieval import hybrid as hybrid_module
+    from lantai.storage.fts import sync_fts
+
+    monkeypatch.setattr(hybrid_module.settings, "VERBATIM_IN_RECALL", False)
+    query = "联邦检索隔离实验"
+    principal = _agent_principal(
+        "agent-a", user_id="user-1", tenant_id="tenant-1", federation_id="fed-a"
+    )
+    session_factory, _ = param_env
+    with session_factory() as session:
+        specs = [
+            (f"01-peer-private-{i}", "联邦记忆检索协议", "user-1", "agent-b", "fed-a", "private")
+            for i in range(6)
+        ]
+        specs.extend(
+            [
+                (
+                    "99-visible",
+                    "联邦记忆检索协议",
+                    "user-1",
+                    visible_agent,
+                    visible_federation,
+                    visible_scope,
+                ),
+                ("foreign-vector", "无关向量候选内容", "user-2", "agent-a", None, "private"),
+            ]
+        )
+        if remedy_branch == "keyword_filtered":
+            specs.append(("00-filtered", query, "user-1", "agent-a", "fed-a", "private"))
+        for memory_id, content, owner, agent, federation, scope in specs:
+            row = MemoryItem(
+                id=memory_id,
+                content=content,
+                user_id=owner,
+                tenant_id="tenant-1",
+                agent_id=agent,
+                federation_id=federation,
+                shared_scope=scope,
+                memory_type="verbatim" if memory_id == "00-filtered" else "fact",
+                lane="rule",
+                decay_score=1.0,
+            )
+            session.add(row)
+            session.flush()
+            sync_fts(session, row.id, row.content)
+        session.commit()
+
+        if remedy_branch == "direct":
+            results = ShiyiEngine(session=session, principal=principal).remedy_search_pipeline(
+                query, limit=1
+            )
+        else:
+
+            class CandidateVectorStore:
+                def search(self, *_args, **_kwargs):
+                    return [{"id": "foreign-vector", "distance": 0.1}]
+
+            def unavailable_embedding(_queries):
+                raise RuntimeError("force keyword fallback")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(hybrid_module, "get_vector_store", lambda: CandidateVectorStore())
+                if remedy_branch != "vector":
+                    patch.setattr(hybrid_module, "embed", unavailable_embedding)
+                results, trace = hybrid_search(
+                    query,
+                    top_k=1,
+                    session=session,
+                    principal=principal,
+                    use_rerank=False,
+                    trace=True,
+                    enable_shiyi=True,
+                )
+            expected_step = {
+                "vector": "shiyi_remedy",
+                "keyword_empty": "shiyi_remedy_keyword",
+                "keyword_filtered": "shiyi_remedy_keyword_filter",
+            }[remedy_branch]
+            assert expected_step in {step["step"] for step in trace}
+        assert [result["memory"]["id"] for result in results] == ["99-visible"]
+
+
+@pytest.mark.parametrize(
+    "bound_tenant, bound_owner",
+    [(None, "user-1"), ("tenant-1", None), ("tenant-1", "other-user")],
+)
+def test_shiyi_bound_identity_filter_precedes_result_limit(param_env, bound_tenant, bound_owner):
+    """同联邦但归属不全或不同的共享行不能挤掉兼容旧行。"""
+    from lantai.cognition.shiyi import ShiyiEngine
+
+    principal = _agent_principal(
+        "agent-a", user_id="user-1", tenant_id="tenant-1", federation_id="fed-a"
+    )
+    session_factory, _ = param_env
+    with session_factory() as session:
+        session.add_all(
+            [
+                MemoryItem(
+                    id="01-incomplete-bound",
+                    content="联邦记忆检索协议",
+                    tenant_id=bound_tenant,
+                    user_id=bound_owner,
+                    agent_id="agent-a",
+                    federation_id="fed-a",
+                    shared_scope="swarm_shared",
+                    lane="rule",
+                    confidence=0.99,
+                ),
+                MemoryItem(
+                    id="99-visible-legacy",
+                    content="联邦记忆检索协议",
+                    tenant_id="tenant-1",
+                    user_id="user-1",
+                    lane="rule",
+                    confidence=0.5,
+                ),
+            ]
+        )
+        session.commit()
+        results = ShiyiEngine(session=session, principal=principal).remedy_search_pipeline(
+            "联邦检索隔离实验", limit=1
+        )
+    assert [result["memory"]["id"] for result in results] == ["99-visible-legacy"]
+
+
+@pytest.mark.parametrize("bound_agent, bound_federation", [("", "fed-a"), ("agent-a", "")])
+def test_shiyi_empty_binding_filter_precedes_result_limit(param_env, bound_agent, bound_federation):
+    """空串归属不是 NULL 历史行，不能占用合法补救结果的名额。"""
+    from lantai.cognition.shiyi import ShiyiEngine
+
+    principal = _agent_principal(
+        "agent-a", user_id="user-1", tenant_id="tenant-1", federation_id="fed-a"
+    )
+    session_factory, _ = param_env
+    with session_factory() as session:
+        session.add_all(
+            [
+                MemoryItem(
+                    id="01-invalid-binding",
+                    content="联邦记忆检索协议",
+                    tenant_id="tenant-1",
+                    user_id="user-1",
+                    agent_id=bound_agent,
+                    federation_id=bound_federation,
+                    lane="rule",
+                    confidence=0.99,
+                ),
+                MemoryItem(
+                    id="99-visible-legacy",
+                    content="联邦记忆检索协议",
+                    tenant_id="tenant-1",
+                    user_id="user-1",
+                    lane="rule",
+                    confidence=0.5,
+                ),
+            ]
+        )
+        session.commit()
+        results = ShiyiEngine(session=session, principal=principal).remedy_search_pipeline(
+            "联邦检索隔离实验", limit=1
+        )
+    assert [result["memory"]["id"] for result in results] == ["99-visible-legacy"]
+
+
+def test_shiyi_bound_key_lane_permissions_remain_an_intersection(param_env, monkeypatch):
+    """部署白名单不能拓宽已绑定密钥在鉴权入口算好的泳道权限。"""
+    from lantai.cognition.shiyi import ShiyiEngine
+    from lantai.core.settings import settings
+
+    monkeypatch.setattr(settings, "AGENT_LANE_BINDINGS", {"agent-a": ["general", "secret"]})
+    principal = Principal(
+        user_id="user-1",
+        agent_id="agent-a",
+        allowed_lanes=["general"],
+        workspace_bound=True,
+    )
+    session_factory, _ = param_env
+    with session_factory() as session:
+        for memory_id, lane, confidence in (
+            ("01-secret", "secret", 0.99),
+            ("99-general", "general", 0.5),
+        ):
+            session.add(
+                MemoryItem(
+                    id=memory_id,
+                    content="联邦记忆检索协议",
+                    user_id="user-1",
+                    agent_id="agent-a",
+                    lane=lane,
+                    confidence=confidence,
+                )
+            )
+        session.commit()
+        result = ShiyiEngine(session=session, principal=principal).remedy_search_pipeline(
+            "联邦检索隔离实验", limit=1
+        )
+    assert [row["memory"]["id"] for row in result] == ["99-general"]
+
+
 def test_add_raw_memory_with_shared_scope(param_env):
     """验证原文直存 add_raw_memory 写入 shared_scope 与 agent_id"""
     session_factory, _ = param_env

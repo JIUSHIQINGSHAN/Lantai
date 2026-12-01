@@ -184,6 +184,8 @@ def get_current_user(request: Request) -> Principal:
                 federation_id,
             )
         )
+        if trusted_federation_id and not bound:
+            raise HTTPException(status_code=403, detail="Agent identity is not bound to API key")
         return Principal(
             tenant_id=key_tenant if bound else tenant_id,
             user_id=user_id,

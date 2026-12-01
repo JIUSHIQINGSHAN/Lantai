@@ -1,4 +1,5 @@
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -71,7 +72,7 @@ class CognitiveContext:
     # 法门（v0.46 Ticket 02 ADR-0067）：程序性 SOP 技能切面
     famen_digest: list[dict] | None = None
     # 佐证（v0.47 Ticket 02 ADR-0068）：证据链反查与印证切面
-    zuozheng_digest: list[dict] | None = None
+    zuozheng_digest: list[dict] | dict | None = None
     # 拾遗（v0.48 Ticket 02 ADR-0069）：遗漏自适应补救召回切面
     shiyi_digest: list[dict] | None = None
     # 校雠（v0.49 Ticket 02 ADR-0070）：智能语义去重与校勘切面
@@ -391,17 +392,111 @@ class CognitiveContext:
             from lantai.llm.fence import wrap_as_data
 
             zz_items = self.zuozheng_digest
-            zz_lines = [f"## Supporting Evidence & Proof Chain (佐证 · {len(zz_items)}):"]
-            for idx, item in enumerate(zz_items[:5], 1):
+            if isinstance(zz_items, dict):
+                evidence_items = zz_items.get("evidence_nodes") or []
+                target_id = zz_items.get("target_memory_id") or "unknown"
+                target_content = zz_items.get("target_content") or ""
+                target_confidence = zz_items.get("confidence_score")
+                target_confidence_str = (
+                    f" [置信度: {target_confidence}]" if target_confidence is not None else ""
+                )
+                zz_lines = [
+                    f"## Supporting Evidence & Proof Chain (佐证 · {len(evidence_items)}):",
+                    f"- [目标记忆{target_confidence_str}] "
+                    f"{wrap_as_data(str(target_content), item_id=target_id)}",
+                ]
+            else:
+                evidence_items = zz_items
+                zz_lines = [f"## Supporting Evidence & Proof Chain (佐证 · {len(evidence_items)}):"]
+
+            for idx, item in enumerate(evidence_items[:5], 1):
                 c = item.get("content") or ""
                 direction = item.get("support_direction") or "supports"
+                direction_label = (
+                    str(direction)
+                    if direction
+                    in {
+                        "supports",
+                        "causes",
+                        "refines",
+                        "triggered_by",
+                        "leads_to",
+                        "direct_evidence",
+                    }
+                    else wrap_as_data(str(direction))
+                )
                 conf = item.get("confidence")
                 conf_str = f" [置信度: {conf}]" if conf is not None else ""
                 reason = item.get("relation_reason") or ""
+                depth = item.get("depth")
+                depth_str = f" [深度: {depth}]" if depth is not None else ""
                 reason_str = f" - {wrap_as_data(str(reason))}" if reason else ""
                 zz_lines.append(
-                    f"- [佐证·E{idx} ({direction}){conf_str}] {wrap_as_data(str(c), item_id=item.get('id'))}{reason_str}"
+                    f"- [佐证·E{idx} ({direction_label}){conf_str}{depth_str}] "
+                    f"{wrap_as_data(str(c), item_id=item.get('id'))}{reason_str}"
                 )
+
+            if isinstance(zz_items, dict):
+
+                def _graph_label(value: object) -> tuple[str, bool]:
+                    text = str(value or "")
+                    return text, bool(re.fullmatch(r"[A-Za-z0-9_.:-]+", text))
+
+                edges = zz_items.get("edges") or []
+                paths = zz_items.get("paths") or []
+                if edges:
+                    zz_lines.append("- **拓扑边:**")
+                    for edge in edges[:8]:
+                        relation = edge.get("relation") or "supports"
+                        reason = edge.get("reason") or ""
+                        reason_str = f" - {wrap_as_data(str(reason))}" if reason else ""
+                        edge_id, edge_id_safe = _graph_label(edge.get("id"))
+                        source_id, source_id_safe = _graph_label(edge.get("source_memory_id"))
+                        target_id, target_id_safe = _graph_label(edge.get("target_memory_id"))
+                        relation_safe = relation in {
+                            "supports",
+                            "causes",
+                            "refines",
+                            "triggered_by",
+                            "leads_to",
+                        }
+                        edge_text = f"{edge_id} ({relation}) {source_id} → {target_id}"
+                        edge_data = (
+                            edge_text
+                            if edge_id_safe and source_id_safe and target_id_safe and relation_safe
+                            else wrap_as_data(edge_text)
+                        )
+                        zz_lines.append(f"  * {edge_data}{reason_str}")
+                if paths:
+                    zz_lines.append("- **溯源路径:**")
+                    for path in paths[:5]:
+                        memory_ids = " → ".join(
+                            _graph_label(item_id)[0] for item_id in path.get("memory_ids", [])
+                        )
+                        edge_ids = ", ".join(
+                            _graph_label(edge_id)[0] for edge_id in path.get("edge_ids", [])
+                        )
+                        raw_evidence_id = path.get("evidence_id")
+                        evidence_id = (
+                            _graph_label(raw_evidence_id)[0] if raw_evidence_id else "无直接证据"
+                        )
+                        path_values = [
+                            *path.get("memory_ids", []),
+                            *path.get("edge_ids", []),
+                        ]
+                        path_values_safe = all(_graph_label(value)[1] for value in path_values)
+                        evidence_id_safe = not raw_evidence_id or _graph_label(raw_evidence_id)[1]
+                        path_text = f"路径 {memory_ids}，边 {edge_ids or '无'}，证据 {evidence_id}"
+                        path_data = (
+                            path_text
+                            if path_values_safe and evidence_id_safe
+                            else wrap_as_data(path_text)
+                        )
+                        zz_lines.append(f"  * {path_data}")
+                if len(evidence_items) > 5 or len(edges) > 8 or len(paths) > 5:
+                    zz_lines.append("- 上下文仅展示前几项；完整反查清单见原始佐证结果。")
+                if zz_items.get("truncated"):
+                    zz_lines.append("- 引擎反查已达深度或资源上限，结果为部分拓扑。")
 
             sections.insert(0, "\n".join(zz_lines))
 

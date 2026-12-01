@@ -47,12 +47,16 @@ def qijuzhu_today_route(
 def qijuzhu_timeline_route(
     days: int = Query(3, ge=1, le=30, description="回溯滑动天数 [1, 30]"),
     limit: int = Query(50, ge=1, le=200, description="最大返回事件条数 [1, 200]"),
+    cluster_gap_minutes: int = Query(
+        180, ge=1, le=1440, description="同一事件聚类的最大邻近间隔（分钟）[1, 1440]"
+    ),
     ctx=Depends(get_current_user),
 ) -> dict[str, Any]:
     """获取滑动时间轴事件脉络流。"""
     return get_timeline_service(
         days=days,
         limit=limit,
+        cluster_gap_minutes=cluster_gap_minutes,
         principal=ctx,
     )
 

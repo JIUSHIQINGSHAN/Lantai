@@ -34,7 +34,8 @@ def fts_conn():
             tenant_id TEXT,
             user_id TEXT,
             session_id TEXT,
-            agent_id TEXT
+            agent_id TEXT,
+            federation_id TEXT
         )
     """)
     conn.execute("INSERT INTO memoryitem (id, lane, domain) VALUES ('mem_1', 'general', 'user')")

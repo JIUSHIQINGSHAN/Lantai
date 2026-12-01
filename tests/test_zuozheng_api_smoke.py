@@ -95,6 +95,10 @@ class TestZuozhengApiSmoke:
         assert inspect_res["target_memory_id"] == target.id
         assert inspect_res["total_nodes"] >= 2
         assert any(n["id"] == support.id for n in inspect_res["evidence_nodes"])
+        prompt = CognitiveContext(task="复核记忆证据", zuozheng_digest=inspect_res).to_prompt()
+        assert target.id in prompt
+        assert support.id in prompt
+        assert any(edge["id"] in prompt for edge in inspect_res["edges"])
 
         # 2. verify_claim_service
         verify_res = verify_claim_service(claim="金丝雀发布错误率如何？", limit=5, principal=p)
@@ -205,3 +209,59 @@ class TestZuozhengApiSmoke:
         assert '<memory_data id="mem-ev-001"' in prompt
         assert "单元测试通过率 100%" in prompt
         assert "CI流水线通过" in prompt
+
+    def test_cognitive_context_renders_graph_paths_and_target(self):
+        """完整反查结果能以受围栏保护的拓扑切面呈现。"""
+        digest = {
+            "target_memory_id": "mem-target-graph",
+            "target_content": "生产读取性能提升",
+            "confidence_score": 0.91,
+            "evidence_nodes": [
+                {
+                    "id": "mem-support-graph",
+                    "content": "Redis 压测吞吐提升",
+                    "node_type": "memory",
+                    "support_direction": "supports",
+                    "confidence": 0.88,
+                    "relation_reason": "实测支持主张",
+                    "depth": 1,
+                },
+                {
+                    "id": "ev-support-graph",
+                    "content": "压测记录可信",
+                    "node_type": "evidence",
+                    "support_direction": "direct_evidence",
+                    "confidence": 0.93,
+                    "relation_reason": "直接证据",
+                    "depth": 1,
+                },
+            ],
+            "edges": [
+                {
+                    "id": "edge-support-graph",
+                    "source_memory_id": "mem-support-graph",
+                    "target_memory_id": "mem-target-graph",
+                    "relation": "supports",
+                    "confidence": 0.88,
+                    "reason": "实测支持主张",
+                    "depth": 1,
+                }
+            ],
+            "paths": [
+                {
+                    "memory_ids": ["mem-support-graph", "mem-target-graph"],
+                    "edge_ids": ["edge-support-graph"],
+                    "evidence_id": "ev-support-graph",
+                    "depth": 1,
+                }
+            ],
+        }
+
+        prompt = CognitiveContext(task="复核性能断言", zuozheng_digest=digest).to_prompt()
+
+        assert "mem-target-graph" in prompt
+        assert '<memory_data id="mem-target-graph"' in prompt
+        assert "路径 mem-support-graph → mem-target-graph" in prompt
+        assert "edge-support-graph (supports)" in prompt
+        assert '<memory_data id="mem-support-graph"' in prompt
+        assert '<memory_data id="ev-support-graph"' in prompt

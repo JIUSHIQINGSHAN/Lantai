@@ -6,12 +6,14 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
+from starlette.requests import Request
 
 import lantai.storage.db as db_module
 from lantai.api.app import app
 from lantai.core.auth import (
     create_api_key,
     dev_mode_allowed,
+    get_current_user,
     match_env_api_key,
 )
 from lantai.core.settings import settings
@@ -132,8 +134,14 @@ class TestAuthEnforced:
             "AGENT_FEDERATION_BINDINGS",
             {"tenant-a|user123|agent-a": "fed-a"},
         )
+        with db_module.get_session() as session:
+            raw_key, api_key = create_api_key(
+                "user123", ["default"], tenant_id="tenant-a", agent_id="agent-a"
+            )
+            session.add(api_key)
+            session.commit()
         headers = {
-            "Authorization": f"Bearer {self.raw_key}",
+            "Authorization": f"Bearer {raw_key}",
             "X-Tenant-Id": "tenant-a",
             "X-Agent-Id": "agent-a",
             "X-Federation-Id": "fed-a",
@@ -147,6 +155,97 @@ class TestAuthEnforced:
         )
         assert rejected.status_code == 403
         assert rejected.json()["detail"] == "Agent federation mismatch"
+
+    @pytest.mark.parametrize("send_federation_header", [True, False])
+    def test_unbound_key_cannot_impersonate_federated_agent(
+        self, client, monkeypatch, send_federation_header
+    ):
+        monkeypatch.setattr(settings, "AGENT_LANE_BINDINGS", {})
+        monkeypatch.setattr(
+            settings, "AGENT_FEDERATION_BINDINGS", {"tenant-a|user123|agent-a": "fed-a"}
+        )
+        headers = {
+            "Authorization": f"Bearer {self.raw_key}",
+            "X-Tenant-Id": "tenant-a",
+            "X-Agent-Id": "agent-a",
+        }
+        if send_federation_header:
+            headers["X-Federation-Id"] = "fed-a"
+        response = client.get("/candidates/pending", headers=headers)
+        assert response.status_code == 403
+        assert response.json()["detail"] == "Agent identity is not bound to API key"
+
+    @pytest.mark.parametrize("deployment_lanes", [{}, {"agent-a": ["general", "secret"]}])
+    @pytest.mark.parametrize(
+        "claims",
+        [
+            {"X-Tenant-Id": "tenant-a"},
+            {"X-User-Id": "user123"},
+            {
+                "X-Tenant-Id": "tenant-a",
+                "X-User-Id": "user123",
+                "X-Agent-Id": "agent-a",
+            },
+            {
+                "X-Tenant-Id": "tenant-a",
+                "X-User-Id": "other-user",
+                "X-Agent-Id": "agent-a",
+            },
+        ],
+    )
+    def test_legacy_headers_preserve_key_user_without_granting_workspace_identity(
+        self, client, monkeypatch, deployment_lanes, claims
+    ):
+        monkeypatch.setattr(settings, "AGENT_LANE_BINDINGS", deployment_lanes)
+        monkeypatch.setattr(settings, "AGENT_FEDERATION_BINDINGS", {})
+        headers = {"Authorization": f"Bearer {self.raw_key}", **claims}
+        request = Request(
+            {
+                "type": "http",
+                "headers": [
+                    (name.lower().encode(), value.encode()) for name, value in headers.items()
+                ],
+            }
+        )
+
+        principal = get_current_user(request)
+
+        assert principal.user_id == "user123"
+        assert principal.tenant_id == claims.get("X-Tenant-Id")
+        assert principal.agent_id == claims.get("X-Agent-Id")
+        assert principal.federation_id is None
+        assert principal.workspace_bound is False
+        expected_lanes = (
+            deployment_lanes["agent-a"]
+            if deployment_lanes and claims.get("X-Agent-Id")
+            else ["default"]
+        )
+        assert principal.allowed_lanes == expected_lanes
+        assert client.get("/candidates/pending", headers=headers).status_code == 200
+        assert client.get("/tongpao/memories", headers=headers).status_code == 403
+
+    def test_legacy_agent_only_lane_binding_does_not_grant_workspace_identity(
+        self, client, monkeypatch
+    ):
+        monkeypatch.setattr(settings, "AGENT_LANE_BINDINGS", {"agent-a": ["general"]})
+        monkeypatch.setattr(settings, "AGENT_FEDERATION_BINDINGS", {})
+        headers = {"authorization": f"Bearer {self.raw_key}", "x-agent-id": "agent-a"}
+        request = Request(
+            {
+                "type": "http",
+                "headers": [(name.encode(), value.encode()) for name, value in headers.items()],
+            }
+        )
+
+        principal = get_current_user(request)
+
+        assert principal.user_id == "user123"
+        assert principal.agent_id == "agent-a"
+        assert principal.tenant_id is None
+        assert principal.federation_id is None
+        assert principal.workspace_bound is False
+        assert principal.allowed_lanes == ["general"]
+        assert client.get("/tongpao/memories", headers=headers).status_code == 403
 
     def test_public_endpoint_with_key_set(self, client):
         resp = client.get("/health")

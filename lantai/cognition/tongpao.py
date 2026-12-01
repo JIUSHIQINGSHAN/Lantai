@@ -126,6 +126,20 @@ class TongpaoEngine:
             raise ValueError(f"shared_scope 必须是 {sorted(VALID_SCOPES)} 之一")
         return scope
 
+    @staticmethod
+    def _validate_thresholds(min_success_count: int, min_agents: int) -> None:
+        if type(min_success_count) is not int or min_success_count < 1:
+            raise ValueError("min_success_count 必须是正整数")
+        if type(min_agents) is not int or min_agents < 1:
+            raise ValueError("min_agents 必须是正整数")
+
+    @staticmethod
+    def _assert_skill_payload(skill_name: str, trigger_rule: str, steps: list[str]) -> None:
+        content = f"{skill_name.strip()}\n{trigger_rule.strip()}\n" + "\n".join(
+            f"{i + 1}. {step.strip()}" for i, step in enumerate(steps)
+        )
+        assert_no_prompt_injection(content)
+
     def _require_principal(self):
         if self.principal is None:
             raise PermissionError("同袍写入必须提供明确 Principal")
@@ -273,16 +287,27 @@ class TongpaoEngine:
     def register_crystal(self, draft: CrystalDraft) -> str:
         """把提取草稿登记为 observing 状态的私有结晶。"""
         principal = self._require_principal()
-        if not draft.skill_name.strip() or not draft.steps:
-            raise ValueError("结晶必须包含 skill_name 与非空 steps")
+        if not isinstance(draft.skill_name, str) or not draft.skill_name.strip():
+            raise ValueError("结晶必须包含 skill_name")
+        if not isinstance(draft.trigger_rule, str):
+            raise ValueError("trigger_rule 必须是文本")
+        if (
+            not isinstance(draft.steps, list)
+            or not draft.steps
+            or not all(isinstance(step, str) and step.strip() for step in draft.steps)
+        ):
+            raise ValueError("结晶必须包含非空文本步骤列表")
+        skill_name = draft.skill_name.strip()
+        trigger_rule = draft.trigger_rule.strip()
         assert_no_prompt_injection(draft.skill_name)
         assert_no_prompt_injection(draft.trigger_rule)
         for step in draft.steps:
             assert_no_prompt_injection(step)
+        self._assert_skill_payload(skill_name, trigger_rule, draft.steps)
         with self._session_scope() as session:
             existing = session.exec(
                 select(SkillCrystal).where(
-                    SkillCrystal.skill_name == draft.skill_name,
+                    SkillCrystal.skill_name == skill_name,
                     SkillCrystal.tenant_id == self._principal_value("tenant_id"),
                     SkillCrystal.federation_id == self._principal_value("federation_id"),
                     SkillCrystal.user_id == self._principal_value("user_id"),
@@ -299,8 +324,8 @@ class TongpaoEngine:
                 user_id=getattr(principal, "user_id", None),
                 agent_id=getattr(principal, "agent_id", None),
                 source_agent_id=getattr(principal, "agent_id", None),
-                skill_name=draft.skill_name.strip(),
-                trigger_rule=draft.trigger_rule.strip(),
+                skill_name=skill_name,
+                trigger_rule=trigger_rule,
                 procedure=draft.procedure,
                 sample_keys=[],
                 hit_count=0,
@@ -367,9 +392,9 @@ class TongpaoEngine:
             crystal.hit_count += 1
             if success:
                 crystal.success_count += 1
+                crystal.replica_agent_ids = sorted({*self._replica_ids(crystal), agent_id})
             else:
                 crystal.failure_count += 1
-            crystal.replica_agent_ids = sorted({*self._replica_ids(crystal), agent_id})
             crystal.shadow_state = "observing"
             crystal.status = "observing"
             crystal.updated_at = utcnow()
@@ -391,19 +416,26 @@ class TongpaoEngine:
         min_agents: int = 2,
     ) -> dict[str, Any]:
         """执行影子考评状态机并写入 SkillPromotionAudit。"""
-        if not isinstance(min_success_count, int) or min_success_count < 1:
-            raise ValueError("min_success_count 必须是正整数")
-        if not isinstance(min_agents, int) or min_agents < 1:
-            raise ValueError("min_agents 必须是正整数")
+        self._require_principal()
+        self._validate_thresholds(min_success_count, min_agents)
         with self._session_scope() as session:
             crystal = self._get_crystal(session, crystal_id)
             resolved_steps = self._steps_from_procedure(crystal.procedure)
-            for value in (crystal.skill_name, crystal.trigger_rule, *resolved_steps):
-                assert_no_prompt_injection(value or "")
+            self._assert_skill_payload(crystal.skill_name, crystal.trigger_rule, resolved_steps)
             replica_ids = self._replica_ids(crystal)
             verification_hash = hashlib.sha256(
                 json.dumps(resolved_steps, ensure_ascii=False, separators=(",", ":")).encode()
             ).hexdigest()
+            if crystal.shadow_state in {"promoted", "rejected"}:
+                return {
+                    "crystal_id": crystal.id,
+                    "decision": crystal.shadow_state,
+                    "reason": f"结晶已处于终态 {crystal.shadow_state}",
+                    "success_count": crystal.success_count,
+                    "cross_agent_count": len(replica_ids),
+                    "verification_hash": verification_hash,
+                    "steps": resolved_steps,
+                }
             if not resolved_steps:
                 decision = "rejected"
                 reason = "步骤为空，拒绝进入公共典籍"
@@ -469,15 +501,26 @@ class TongpaoEngine:
         min_agents: int = 2,
     ) -> dict[str, Any]:
         """将已达标结晶发布到公共典籍，并广播可增量同步的版本。"""
+        self._require_principal()
+        self._validate_thresholds(min_success_count, min_agents)
         with self._session_scope() as session:
             crystal = self._get_crystal(session, crystal_id)
+            if not all(
+                isinstance(value, str) and value.strip()
+                for value in (
+                    crystal.tenant_id,
+                    crystal.user_id,
+                    crystal.agent_id,
+                    crystal.federation_id,
+                )
+            ):
+                raise ValueError("晋升结晶必须包含完整属主身份")
             if crystal.shadow_state == "promoted":
                 promotion = session.exec(
                     select(SkillPromotionAudit)
                     .where(
                         SkillPromotionAudit.crystal_id == crystal.id,
                         SkillPromotionAudit.decision == "promoted",
-                        SkillPromotionAudit.promoted_memory_id.is_not(None),
                     )
                     .order_by(SkillPromotionAudit.created_at.desc())
                 ).first()
@@ -491,7 +534,8 @@ class TongpaoEngine:
                         select(SwarmKnowledgeEvent)
                         .where(
                             SwarmKnowledgeEvent.memory_id == memory.id,
-                            SwarmKnowledgeEvent.federation_id == (crystal.federation_id or ""),
+                            SwarmKnowledgeEvent.tenant_id == crystal.tenant_id,
+                            SwarmKnowledgeEvent.federation_id == crystal.federation_id,
                             SwarmKnowledgeEvent.event_type == "published",
                         )
                         .order_by(SwarmKnowledgeEvent.id)
@@ -499,8 +543,15 @@ class TongpaoEngine:
                     if memory is not None
                     else None
                 )
-                if promotion is None or memory is None or event is None:
-                    raise RuntimeError("已晋升结晶缺少公共记忆或发布事件流痕")
+                if (
+                    promotion is None
+                    or memory is None
+                    or memory.status != "active"
+                    or memory.shared_scope != SHARED_SCOPE
+                    or not self._memory_visible(memory)
+                    or event is None
+                ):
+                    raise ValueError("已晋升结晶的公共技能或发布事件不可用")
                 return {
                     "ok": True,
                     "crystal_id": crystal.id,
@@ -534,7 +585,7 @@ class TongpaoEngine:
                 effective_principal = Principal(
                     tenant_id=crystal.tenant_id,
                     user_id=crystal.user_id,
-                    agent_id=crystal.source_agent_id or crystal.agent_id,
+                    agent_id=crystal.agent_id,
                     federation_id=crystal.federation_id,
                 )
             resolved_steps = evaluation["steps"]
@@ -611,6 +662,7 @@ class TongpaoEngine:
             "status": "promoted",
             "shared_scope": SHARED_SCOPE,
             "swarm_version": swarm_version,
+            "reason": evaluation["reason"],
             "steps": resolved_steps,
         }
 
