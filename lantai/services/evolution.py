@@ -2,6 +2,7 @@ from sqlmodel import Session, select
 
 from lantai.core.ids import new_id
 from lantai.core.time import utcnow
+from lantai.memory.policies import role_decay_class
 from lantai.models.tables import CognitiveRole, MemoryEdge, MemoryItem
 
 
@@ -17,6 +18,7 @@ def evaluate_and_evolve(
         id=new_id("mem"),
         content=belief_content,
         role=CognitiveRole.BELIEF,
+        decay_class=role_decay_class(CognitiveRole.BELIEF),  # 巡检 2026-12-02：见 role_decay_class
         confidence=1.0,  # Initial high confidence
         valid_from=utcnow(),  # 主张自落库起生效（票 08：写入点显式声明）
     )
