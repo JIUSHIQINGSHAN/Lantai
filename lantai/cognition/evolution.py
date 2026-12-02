@@ -6,6 +6,7 @@ from sqlmodel import Session, select
 from lantai.core.ids import new_id
 from lantai.core.text import normalize_for_index
 from lantai.core.time import iso_utc, utcnow
+from lantai.memory.policies import role_decay_class
 from lantai.models.tables import CognitivePattern, CognitiveRole, MemoryItem
 
 
@@ -223,6 +224,9 @@ class EvolutionEngine:
                     id=new_id("mem"),
                     content=pat.description,
                     role=CognitiveRole.BELIEF,
+                    # 写侧按角色落衰减类（巡检 2026-12-02）：ADR-0100 起检索以持久化
+                    # decay_class 为准，不落就吃到列默认 episodic（30 天半衰）
+                    decay_class=role_decay_class(CognitiveRole.BELIEF),
                     confidence=score,
                     status="candidate",  # Must be candidate
                     source_ids=pat.source_ids,
@@ -287,6 +291,9 @@ class EvolutionEngine:
                     id=new_id("mem"),
                     content=b.content,
                     role=CognitiveRole.RULE,
+                    # 写侧按角色落衰减类（巡检 2026-12-02）：ADR-0100 起检索以持久化
+                    # decay_class 为准，不落就吃到列默认 episodic（30 天半衰）
+                    decay_class=role_decay_class(CognitiveRole.RULE),
                     confidence=score,
                     status="candidate",
                     source_ids=[b.id] + (b.source_ids or []),
@@ -333,6 +340,9 @@ class EvolutionEngine:
                     id=new_id("mem"),
                     content=r.content,
                     role=CognitiveRole.PRINCIPLE,
+                    # 写侧按角色落衰减类（巡检 2026-12-02）：ADR-0100 起检索以持久化
+                    # decay_class 为准，不落就吃到列默认 episodic（30 天半衰）
+                    decay_class=role_decay_class(CognitiveRole.PRINCIPLE),
                     confidence=score,
                     status="candidate",
                     source_ids=[r.id] + (r.source_ids or []),
