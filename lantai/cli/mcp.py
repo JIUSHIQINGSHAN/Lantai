@@ -327,6 +327,9 @@ def handle_search(params: dict) -> dict:
         from lantai.llm.fence import FENCE_DECLARATION
 
         ret["data_fence_notice"] = FENCE_DECLARATION
+    # The ambient summary is current-only; it cannot describe a historical view.
+    if any(value is not None for value in temporal_kwargs.values()):
+        return ret
     # v0.4 Cognitive Middleware: 自动注入认知上下文摘要（无需 Agent 显式调用心斋）
     try:
         from lantai.runtime.middleware import build_cognitive_summary
@@ -335,11 +338,11 @@ def handle_search(params: dict) -> dict:
         # 票 61：透传身份——此前不传，rules/failures 双轨在 build_cognitive_summary
         # 内按 None 处理（rules 票 57 收敛 default；failures 票 61 同轨）。
         # 宿主透传 user_id 时摘要按该身份收窄，不再跨用户泄漏。
-        _inj_principal = _principal_from_params(params)
         cog_summary = build_cognitive_summary(
             task_desc,
-            user_id=getattr(_inj_principal, "user_id", None) if _inj_principal else None,
-            tenant_id=getattr(_inj_principal, "tenant_id", None) if _inj_principal else None,
+            user_id=getattr(principal, "user_id", None),
+            tenant_id=getattr(principal, "tenant_id", None),
+            principal=principal,
         )
         if cog_summary:
             ret["cognitive_summary"] = cog_summary

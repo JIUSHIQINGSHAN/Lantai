@@ -1,7 +1,7 @@
 """更漏（ADR-0048/票 09）检索时效视图：as-of 与时间窗的纯过滤函数。
 
 读面哲学（spec §3.2/§3.3）：**写侧宁 miss 不脏写，读侧宁多见不错删**——
-- I4：event_time IS NULL（含 temporal_unknown）在任何模式下不因时间条件硬排除；
+- I4：vf/vt/event_time 全 NULL（时间信息完全未知）在任何模式下不因时间条件硬排除；
 - TEMPORAL_ASOF_STRICT 作用域仅 as-of 视图；时间窗模式无「严格剔除」；
 - second 精度是闭点区间特例（spec §2.3）：t ∈ 窗口即命中，不得按左闭右开读成空集。
 
@@ -102,7 +102,7 @@ def window_matches(item, time_from: datetime, time_to: datetime) -> tuple:
     """时间窗判定（spec §3.3）：E(event_time) 与窗口重叠 ∨ 有效期区间与窗口重叠。
 
     matched_by 取最具体者：event_interval > validity > unknown_soft（I4：
-    temporal_unknown 软放行；窗口模式无严格剔除——显式给了窗口，未命中窗口
+    时间信息完全未知时软放行；已知有效期与窗口不相交则不命中。窗口模式无严格开关——未命中窗口
     本就不命中；fuzzy/unknown 仅由调用方按乘子降权）。返回 (命中, matched_by)。
     """
     w0, w1 = _ensure_utc(time_from), _ensure_utc(time_to)
@@ -117,8 +117,8 @@ def window_matches(item, time_from: datetime, time_to: datetime) -> tuple:
         hi = vt if vt else datetime.max.replace(tzinfo=UTC)
         if lo < w1 and hi > w0:
             return True, "validity"
-    if item.event_time is None:
-        return True, "unknown_soft"  # I4：event_time IS NULL 永不硬排除
+    if vf is None and vt is None and item.event_time is None:
+        return True, "unknown_soft"  # I4：时间信息完全未知，永不硬排除
     return False, ""
 
 

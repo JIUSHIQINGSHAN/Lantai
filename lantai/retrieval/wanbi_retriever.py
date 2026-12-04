@@ -56,6 +56,35 @@ def fact_read_scope(
                     or_(no_source, MemoryItem.tenant_id == tenant, MemoryItem.tenant_id.is_(None)),
                 ]
             )
+        agent = getattr(principal, "agent_id", None)
+        if agent:
+            clauses.extend(
+                [
+                    or_(
+                        no_source,
+                        MemoryItem.agent_id == agent,
+                        MemoryItem.agent_id.is_(None),
+                        MemoryItem.shared_scope == "swarm_shared",
+                    ),
+                    or_(
+                        FactAtomic.agent_id == agent,
+                        FactAtomic.agent_id.is_(None),
+                    ),
+                ]
+            )
+        federation = getattr(principal, "federation_id", None)
+        source_federation = MemoryItem.federation_id.is_(None)
+        user = getattr(principal, "user_id", None)
+        if federation and tenant and user:
+            source_federation = or_(
+                source_federation,
+                and_(
+                    MemoryItem.federation_id == federation,
+                    MemoryItem.tenant_id == tenant,
+                    MemoryItem.user_id == user,
+                ),
+            )
+        clauses.append(or_(no_source, source_federation))
     # FactAtomic has no lane column: "fact" on graph output is a type label.
     # Sourced facts inherit the source lane; sourceless legacy facts keep their scope.
     for lanes in (allowed_lanes, read_lanes(principal)):
@@ -86,36 +115,75 @@ def _utc_microseconds(value: ColumnElement[Any]) -> ColumnElement[int]:
     return cast(func.strftime("%s", whole), BigInteger) * 1_000_000 + micros
 
 
-def fact_validity_clause(as_of: Any = None, *, include_source: bool = False) -> ColumnElement[bool]:
-    """Require a fact's half-open validity interval at one normalized instant."""
+def fact_validity_clause(
+    as_of: Any = None,
+    *,
+    include_source: bool = False,
+    time_from: Any = None,
+    time_to: Any = None,
+) -> ColumnElement[bool]:
+    """Require fact/source validity at an instant or overlapping a half-open window."""
     from lantai.retrieval.temporal import _ensure_utc
 
-    instant = iso_utc(_ensure_utc(as_of)) if as_of is not None else iso_utc(utcnow())
-    at = _utc_microseconds(literal(instant))
+    window = as_of is None and time_from is not None and time_to is not None
+    if window:
+        start, end = _ensure_utc(time_from), _ensure_utc(time_to)
+        if start >= end:
+            return false()
+        lower = _utc_microseconds(literal(iso_utc(start)))
+        upper = _utc_microseconds(literal(iso_utc(end)))
+    else:
+        instant = iso_utc(_ensure_utc(as_of)) if as_of is not None else iso_utc(utcnow())
+        lower = upper = _utc_microseconds(literal(instant))
+
+    def starts_before(value):
+        normalized = _utc_microseconds(col(value))
+        return normalized < upper if window else normalized <= upper
+
     clauses = [
         or_(
             FactAtomic.valid_from.is_(None),
-            _utc_microseconds(col(FactAtomic.valid_from)) <= at,
+            starts_before(FactAtomic.valid_from),
         ),
         or_(
             FactAtomic.valid_to.is_(None),
-            _utc_microseconds(col(FactAtomic.valid_to)) > at,
+            _utc_microseconds(col(FactAtomic.valid_to)) > lower,
         ),
     ]
     if include_source:
+        source_clauses = [
+            or_(
+                MemoryItem.valid_from.is_(None),
+                starts_before(MemoryItem.valid_from),
+            ),
+            or_(
+                MemoryItem.valid_to.is_(None),
+                _utc_microseconds(col(MemoryItem.valid_to)) > lower,
+            ),
+        ]
+        if window:
+            # Each interval hitting the window is insufficient: they must also
+            # overlap each other for the sourced claim to be true at any instant.
+            source_clauses.extend(
+                [
+                    or_(
+                        FactAtomic.valid_from.is_(None),
+                        MemoryItem.valid_to.is_(None),
+                        _utc_microseconds(col(FactAtomic.valid_from))
+                        < _utc_microseconds(col(MemoryItem.valid_to)),
+                    ),
+                    or_(
+                        MemoryItem.valid_from.is_(None),
+                        FactAtomic.valid_to.is_(None),
+                        _utc_microseconds(col(MemoryItem.valid_from))
+                        < _utc_microseconds(col(FactAtomic.valid_to)),
+                    ),
+                ]
+            )
         clauses.append(
             or_(
                 col(FactAtomic.source_memory_id).is_(None),
-                and_(
-                    or_(
-                        MemoryItem.valid_from.is_(None),
-                        _utc_microseconds(col(MemoryItem.valid_from)) <= at,
-                    ),
-                    or_(
-                        MemoryItem.valid_to.is_(None),
-                        _utc_microseconds(col(MemoryItem.valid_to)) > at,
-                    ),
-                ),
+                and_(*source_clauses),
             )
         )
     return and_(*clauses)
@@ -204,6 +272,9 @@ def search_atomic_facts_by_query(
     limit: int = 5,
     as_of: Any = None,
     allowed_lanes: list[str] | None = None,
+    as_of_recorded: Any = None,
+    time_from: Any = None,
+    time_to: Any = None,
 ) -> list[dict]:
     """通过 query 中的实体名或子串反查原子事实。
 
@@ -239,7 +310,7 @@ def search_atomic_facts_by_query(
     # 抽取/手工/基准写入都会产生）照常可检索；有来源的事实，来源记忆必须仍存在且为
     # active（来源已删除 -> LEFT JOIN 得 NULL -> 排除；来源已归档/撤回 -> 排除）。
     stmt_fact = (
-        select(FactAtomic)
+        select(FactAtomic, MemoryItem)
         .outerjoin(MemoryItem, col(FactAtomic.source_memory_id) == col(MemoryItem.id))
         .where(FactAtomic.confidence > 0.0)
         .where(_source_alive_clause())
@@ -263,8 +334,54 @@ def search_atomic_facts_by_query(
     if conditions:
         stmt_fact = stmt_fact.where(or_(*conditions))
 
-    # Current and historical queries both exclude future and expired facts.
-    stmt_fact = stmt_fact.where(fact_validity_clause(as_of))
+    stmt_fact = stmt_fact.where(
+        fact_validity_clause(as_of, include_source=True, time_from=time_from, time_to=time_to),
+        or_(
+            col(FactAtomic.source_memory_id).is_(None),
+            MemoryItem.lifecycle_status != "retired",
+        ),
+    )
 
-    facts = session.exec(stmt_fact.limit(limit)).all()
-    return _hydrate_facts_with_projections(session, list(facts))
+    from lantai.retrieval.temporal import _ensure_utc
+
+    if as_of_recorded is not None:
+        cutoff = _utc_microseconds(literal(iso_utc(_ensure_utc(as_of_recorded))))
+        stmt_fact = stmt_fact.where(
+            _utc_microseconds(col(FactAtomic.created_at)) <= cutoff,
+            or_(
+                col(FactAtomic.source_memory_id).is_(None),
+                _utc_microseconds(col(MemoryItem.created_at)) <= cutoff,
+            ),
+        )
+
+    rows = session.exec(stmt_fact.limit(limit)).all()
+    results = _hydrate_facts_with_projections(session, [fact for fact, _ in rows])
+    current_time = utcnow()
+    if as_of is not None:
+        view = "as_of"
+    elif time_from is not None and time_to is not None:
+        view = "window"
+    elif as_of_recorded is not None:
+        view = "recorded"
+    else:
+        view = "current"
+    for result, (fact, source) in zip(results, rows, strict=True):
+        lifecycle = source.lifecycle_status if source is not None else None
+        reasons = ["superseded"] if lifecycle == "superseded" else []
+        owners = (fact, source) if source is not None else (fact,)
+        if any(
+            owner.valid_from and _ensure_utc(owner.valid_from) > current_time for owner in owners
+        ):
+            reasons.append("not_yet_valid")
+        if any(owner.valid_to and _ensure_utc(owner.valid_to) <= current_time for owner in owners):
+            reasons.append("expired")
+        result.update(
+            source_version=source.version if source is not None else None,
+            source_lifecycle_status=lifecycle,
+            visibility={
+                "view": view,
+                "is_current": not reasons,
+                "non_current_reasons": reasons,
+            },
+        )
+    return results

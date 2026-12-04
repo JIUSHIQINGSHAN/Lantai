@@ -873,17 +873,25 @@ class CognitiveContextBuilder:
         `_apply_supersede_guard` 口径不同、不统一：闸丢弃要「superseded 且
         superseded_by 非空且新值在场」，这里无条件排除（DDL NOT NULL
         DEFAULT 'active'，无 NULL 误杀面）。排序与七切面分流不动。
+        已退役（retired，枚举语义等同 archived）的知识同样退出当前注入，
+        不依赖管道 status 同步归档；weakened 仍可参与排序。
 
         admin/system 全权（不走本函数的归属半边）。
-        非管理员同时受 tenant 与 lane 约束；NULL 租户保留历史兼容，空分区授权
-        表示没有可读分区。过滤在排序、切面、冲突和追问生成之前统一生效。
+        非管理员同时受 tenant、Agent 私有范围、联邦与 lane 约束；NULL 联邦
+        保留历史归属兼容，已绑定联邦行要求租户、用户、联邦完整匹配。
+        空分区授权表示没有可读分区。过滤在排序、切面、冲突和追问生成之前生效。
+        本入口只构建当前上下文，未到 valid_from 的行不注入；NULL 时间仍保留，
+        已过 valid_to 不在本票收紧（ADR-0048 当前态兼容口径）。
         """
         from lantai.core.acl import active_bindings, allowed_lanes
+        from lantai.core.time import utcnow
         from lantai.services.work_item_service import _viewer_of
 
         stmt = select(MemoryItem).where(
             MemoryItem.status == "active",
             MemoryItem.lifecycle_status != LifecycleStatus.SUPERSEDED,
+            MemoryItem.lifecycle_status != LifecycleStatus.RETIRED,
+            MemoryItem.valid_from.is_(None) | (MemoryItem.valid_from <= utcnow()),
         )
         principal = self.principal
         if principal is not None and bool(getattr(principal, "is_admin", False)):
@@ -899,6 +907,22 @@ class CognitiveContextBuilder:
             )
         lanes = getattr(principal, "allowed_lanes", None)
         agent_id = getattr(principal, "agent_id", None)
+        if agent_id:
+            stmt = stmt.where(
+                (MemoryItem.agent_id == agent_id)
+                | MemoryItem.agent_id.is_(None)
+                | (MemoryItem.shared_scope == "swarm_shared")
+            )
+        federation_id = getattr(principal, "federation_id", None)
+        user_id = getattr(principal, "user_id", None)
+        federation_scope = MemoryItem.federation_id.is_(None)
+        if federation_id and tenant and user_id:
+            federation_scope = federation_scope | (
+                (MemoryItem.federation_id == federation_id)
+                & (MemoryItem.tenant_id == tenant)
+                & (MemoryItem.user_id == user_id)
+            )
+        stmt = stmt.where(federation_scope)
         if agent_id and active_bindings():
             bound_lanes = allowed_lanes(agent_id) or []
             lanes = (
@@ -985,7 +1009,7 @@ class CognitiveContextBuilder:
         # 3. 拉取 FailureRecord（票 61）：归属收敛 + 排序——
         # 此前全库裸拉、无排序、`failures[:top_k]` 负值反向切片把最旧失败
         # 喂进 prompt。口径同 `_owned_memory_stmt`：viewer_of 收敛
-        # （None→"default"），NULL 老行人人可读；admin/system 全量；
+        # （None→"default"），租户按调用身份收窄，NULL 老行保留兼容；admin/system 全量；
         # 按 created_at 降序取最新 k 条（NULL created_at 沉底——旧行「未记录」
         # 不冒充最新）；top_k 拒绝语义已在 build() 入口先验。
         failures_stmt = select(FailureRecord)
@@ -995,6 +1019,11 @@ class CognitiveContextBuilder:
             failures_stmt = failures_stmt.where(
                 (FailureRecord.user_id == viewer) | (FailureRecord.user_id.is_(None))
             )
+            tenant = getattr(principal, "tenant_id", None)
+            if tenant is not None:
+                failures_stmt = failures_stmt.where(
+                    (FailureRecord.tenant_id == tenant) | FailureRecord.tenant_id.is_(None)
+                )
         failures = self.db.exec(failures_stmt).all()
         # NULL created_at 沉底（created_at 有 default_factory，实践中难触达；
         # 边角防御：min 表示「最旧」，reverse 后排最后）

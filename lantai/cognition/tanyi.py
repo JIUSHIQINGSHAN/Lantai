@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -333,6 +334,8 @@ class TanyiEngine:
         query: str | None = None,
         limit: int = 10,
         user_id: str | None = None,
+        *,
+        memory_filter: Callable[[MemoryItem], bool] | None = None,
     ) -> list[TanyiProbeItem]:
         """主动扫描未决冲突与低置信度事实，输出探针候选列表。
 
@@ -342,6 +345,7 @@ class TanyiEngine:
         - 二者皆 None 时不过滤（MCP/脚本内部调用既有口径）。
 
         严格租户隔离：仅扫描 status == active 的记忆。
+        可选 memory_filter 在计入 limit 前应用调用方的额外可见策略。
         """
         probes: list[TanyiProbeItem] = []
         seen_mem_ids: set[str] = set()
@@ -363,6 +367,8 @@ class TanyiEngine:
             .where(ConflictEvent.status == "open", *item_scope)
         ).all()
         for conf, item in conflict_rows:
+            if memory_filter is not None and not memory_filter(item):
+                continue
             # 獬豸：incoming_ref 会被 generate_clarification_prompts 渲染进追问
             if is_blocked_by_injection_guard(conf.incoming_ref):
                 continue
@@ -391,6 +397,8 @@ class TanyiEngine:
         ).all()
         for item in fuzzy_rows:
             if item.id in seen_mem_ids:
+                continue
+            if memory_filter is not None and not memory_filter(item):
                 continue
             if clean_q and not self._matches_query(clean_q, item.content, None):
                 continue

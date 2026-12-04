@@ -2,12 +2,13 @@ import math
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy import and_, or_
 from sqlmodel import select
 
-from lantai.core.acl import vector_owner_filter
+from lantai.core.acl import read_lanes, vector_owner_filter
 from lantai.core.logger import logger
 from lantai.core.settings import settings
 from lantai.core.time import utcnow
@@ -396,6 +397,54 @@ def _converge_principal(principal):
     return principal
 
 
+def _result_visibility(
+    memory: dict, *, as_of=None, time_from=None, time_to=None, as_of_recorded=None
+):
+    """Describe lifecycle/time visibility without changing the original evidence."""
+    from lantai.retrieval.temporal import _ensure_utc, asof_matches, window_matches
+
+    temporal = SimpleNamespace(
+        **{
+            name: _ensure_utc(memory[name]) if memory.get(name) else None
+            for name in ("valid_from", "valid_to", "event_time")
+        },
+        event_time_precision=memory.get("event_time_precision") or "",
+    )
+    current_time = utcnow()
+    view = "current"
+    if as_of is not None:
+        view = "as_of"
+        _, matched_by = asof_matches(temporal, as_of)
+    elif time_from is not None and time_to is not None:
+        view = "window"
+        _, matched_by = window_matches(temporal, time_from, time_to)
+    elif as_of_recorded is not None:
+        view = "recorded"
+        matched_by = ""
+    else:
+        _, matched_by = asof_matches(temporal, current_time)
+
+    lifecycle = str(memory.get("lifecycle_status") or "active").lower()
+    reasons = []
+    if lifecycle in ("superseded", "retired"):
+        reasons.append(lifecycle)
+    if temporal.valid_from and temporal.valid_from > current_time:
+        reasons.append("not_yet_valid")
+    if temporal.valid_to and temporal.valid_to <= current_time:
+        reasons.append("expired")
+    if matched_by == "missed_soft" and view in ("as_of", "window"):
+        reasons.append("outside_requested_time")
+    return {
+        "view": view,
+        "version": memory.get("version"),
+        "lifecycle_status": lifecycle,
+        "is_current": not reasons,
+        "non_current_reasons": reasons,
+        "matched_by": matched_by,
+        "temporal_unknown": not any((temporal.valid_from, temporal.valid_to, temporal.event_time)),
+    }
+
+
 def hybrid_search(
     query: str,
     top_k: int = 5,
@@ -452,12 +501,24 @@ def hybrid_search(
     **不动承重墙，在调用方收敛**——worker 直调它仍全表，本路径被收窄。
     """
     principal = _converge_principal(principal)
+    # Empty caller lists mean "no requested filter" (including SearchReq's
+    # default); an empty effective principal scope below still means no access.
+    lanes = lanes or None
+    principal_lanes = None if _is_system_viewer(principal) else read_lanes(principal)
+    if principal_lanes is not None:
+        lanes = (
+            list(principal_lanes)
+            if lanes is None
+            else [lane for lane in lanes if lane in principal_lanes]
+        )
+    if lanes == []:
+        return ([], []) if trace else []
     effective_params = params or RetrievalParams.from_overrides(param_overrides)
     if layer is not None:
         effective_params = RetrievalParams.from_overrides(
             {**effective_params.__dict__, "hierarchical_layer": layer}
         )
-    return _hybrid_search_impl(
+    output = _hybrid_search_impl(
         query,
         top_k,
         memory_types,
@@ -477,19 +538,46 @@ def hybrid_search(
         enable_shiyi=enable_shiyi,
         budget_s=budget_s,
     )
+    results = output[0] if isinstance(output, tuple) else output
+    for result in results:
+        result["visibility"] = _result_visibility(
+            result.get("memory") or {},
+            as_of=as_of,
+            time_from=time_from,
+            time_to=time_to,
+            as_of_recorded=as_of_recorded,
+        )
+    return output
 
 
 def _filter_remedy_federation(results: list[dict], principal, session=None) -> list[dict]:
     """补救结果缺少归属元数据，按 SQLite 真源核验联邦与 Agent 私有边界。"""
-    if not results or bool(getattr(principal, "is_admin", False)) or _is_system_viewer(principal):
+    if not results:
         return results
     memory_ids = {(result.get("memory") or {}).get("id") for result in results}
     memory_ids.discard(None)
     if not memory_ids:
         return []
 
-    def _visible_ids(s):
-        stmt = select(MemoryItem.id).where(MemoryItem.id.in_(memory_ids))
+    def _visible_items(s):
+        stmt = select(MemoryItem).where(
+            MemoryItem.id.in_(memory_ids),
+            MemoryItem.status == "active",
+            MemoryItem.lifecycle_status.not_in(["superseded", "retired"]),
+            or_(MemoryItem.valid_from.is_(None), MemoryItem.valid_from <= utcnow()),
+            or_(MemoryItem.valid_to.is_(None), MemoryItem.valid_to > utcnow()),
+        )
+        if bool(getattr(principal, "is_admin", False)) or _is_system_viewer(principal):
+            return s.exec(stmt).all()
+        viewer = getattr(principal, "user_id", None) or "default"
+        stmt = stmt.where(or_(MemoryItem.user_id == viewer, MemoryItem.user_id.is_(None)))
+        if getattr(principal, "tenant_id", None):
+            stmt = stmt.where(
+                or_(MemoryItem.tenant_id == principal.tenant_id, MemoryItem.tenant_id.is_(None))
+            )
+        lanes = read_lanes(principal)
+        if lanes is not None:
+            stmt = stmt.where(MemoryItem.lane.in_(lanes))
         agent_id = getattr(principal, "agent_id", None)
         if agent_id:
             stmt = stmt.where(
@@ -512,14 +600,40 @@ def _filter_remedy_federation(results: list[dict], principal, session=None) -> l
                     MemoryItem.user_id == user_id,
                 ),
             )
-        return set(s.exec(stmt.where(scope)).all())
+        return s.exec(stmt.where(scope)).all()
 
     if session is not None:
-        visible_ids = _visible_ids(session)
+        visible = _visible_items(session)
     else:
         with db.get_session() as s:
-            visible_ids = _visible_ids(s)
-    return [result for result in results if (result.get("memory") or {}).get("id") in visible_ids]
+            visible = _visible_items(s)
+    by_id = {item.id: item for item in visible}
+    kept = []
+    for result in results:
+        memory = result.get("memory") or {}
+        item = by_id.get(memory.get("id"))
+        if item is None:
+            continue
+        source = item.model_dump(mode="json")
+        for name in (
+            "version",
+            "status",
+            "lifecycle_status",
+            "superseded_by",
+            "valid_from",
+            "valid_to",
+            "event_time",
+            "event_time_precision",
+            "tenant_id",
+            "user_id",
+            "agent_id",
+            "federation_id",
+            "shared_scope",
+            "lane",
+        ):
+            memory[name] = source[name]
+        kept.append(result)
+    return kept
 
 
 def _remedy_contract_conflict(
@@ -541,9 +655,13 @@ def _remedy_contract_conflict(
     召出 lane=coding 的行——主流水线施加的契约，兜底一条都不带。宁 miss 不脏召：
     这些参数在场时零召回就如实返空。
     """
+    principal_lanes = read_lanes(principal)
+    # The remedy already enforces the principal's full lane scope; only a
+    # narrower caller-selected subset is an unsupported remedy contract.
+    lane_conflict = bool(lanes) and (principal_lanes is None or set(lanes) != set(principal_lanes))
     return bool(
         memory_types
-        or lanes
+        or lane_conflict
         or shared_scope
         or as_of is not None
         or time_from is not None
@@ -790,6 +908,9 @@ def _hybrid_search_impl(
             select(MemoryItem)
             .where(MemoryItem.id.in_(list(all_ids)))
             .where(MemoryItem.status == "active")
+            .where(
+                or_(MemoryItem.lifecycle_status.is_(None), MemoryItem.lifecycle_status != "retired")
+            )
         )
         # 最后一道归属过滤（票 `.scratch/mcp-identity-gaps/11`）：
         # **这一层是"任一通道放行就进最终结果"的那个漏洞面**——
@@ -855,7 +976,8 @@ def _hybrid_search_impl(
     if shared_scope and shared_scope != "all":
         items = [m for m in items if getattr(m, "shared_scope", "private") == shared_scope]
 
-    items = _chronos_filter(items, as_of=as_of)
+    if as_of is not None or time_from is None or time_to is None:
+        items = _chronos_filter(items, as_of=as_of)
     from lantai.retrieval.temporal import temporal_view_filter
 
     items, _temporal_explain = temporal_view_filter(
@@ -1025,11 +1147,14 @@ def _hybrid_search_impl(
                 "decay_class": decay_class_name,
                 "decay_multiplier": round(_age_multiplier(m), 4),
             }
+            if m.id in _temporal_explain:
+                breakdowns[m.id]["temporal"] = _temporal_explain[m.id]
 
     # 按照分数降序排列
     scored_items.sort(key=lambda x: x[0], reverse=True)
 
-    scored_items = _apply_supersedes_order(scored_items, breakdowns, params=p, session=session)
+    if as_of is None and not (time_from is not None and time_to is not None):
+        scored_items = _apply_supersedes_order(scored_items, breakdowns, params=p, session=session)
     # MMR 多样性选择（v022 吸收 M4，默认关）：mmr = λ·相关 −(1−λ)·冗余。
     # 关闭/候选不足时逐条退回按分截断，与改前一字不差（零回归铁律）。
     if p.mmr_enabled and len(scored_items) > fetch_n:
@@ -1062,9 +1187,10 @@ def _hybrid_search_impl(
                     reranked_scored.append((r["score"], candidates[idx][1]))
                 elif r.get("document") in doc_to_m:
                     reranked_scored.append((r["score"], doc_to_m[r["document"]]))
-            reranked_scored = _apply_supersedes_order(
-                reranked_scored, breakdowns, params=p, session=session
-            )
+            if as_of is None and not (time_from is not None and time_to is not None):
+                reranked_scored = _apply_supersedes_order(
+                    reranked_scored, breakdowns, params=p, session=session
+                )
             results = []
             for s, m in reranked_scored:
                 item = {
@@ -1084,6 +1210,9 @@ def _hybrid_search_impl(
                 principal=principal,
                 as_of=as_of,
                 allowed_lanes=lanes,
+                as_of_recorded=as_of_recorded,
+                time_from=time_from,
+                time_to=time_to,
             )
             if trace:
                 t4 = time.perf_counter()
@@ -1113,7 +1242,15 @@ def _hybrid_search_impl(
             item["explain"] = breakdowns.get(m.id)
         results.append(item)
     _attach_wanbi_facts(
-        results, query, session=session, principal=principal, as_of=as_of, allowed_lanes=lanes
+        results,
+        query,
+        session=session,
+        principal=principal,
+        as_of=as_of,
+        allowed_lanes=lanes,
+        as_of_recorded=as_of_recorded,
+        time_from=time_from,
+        time_to=time_to,
     )
     if trace:
         t4 = time.perf_counter()
@@ -1133,7 +1270,15 @@ def _hybrid_search_impl(
 
 
 def _attach_wanbi_facts(
-    results: list, query: str, session=None, principal=None, as_of=None, allowed_lanes=None
+    results: list,
+    query: str,
+    session=None,
+    principal=None,
+    as_of=None,
+    allowed_lanes=None,
+    as_of_recorded=None,
+    time_from=None,
+    time_to=None,
 ) -> None:
     """完璧（ADR-0057）：当检索 query 包含多实体时，将原子事实按来源记忆血统或相关度挂载。"""
     if not results or not query:
@@ -1143,7 +1288,15 @@ def _attach_wanbi_facts(
 
         def _do_search(s):
             return search_atomic_facts_by_query(
-                s, query, principal=principal, limit=5, as_of=as_of, allowed_lanes=allowed_lanes
+                s,
+                query,
+                principal=principal,
+                limit=5,
+                as_of=as_of,
+                allowed_lanes=allowed_lanes,
+                as_of_recorded=as_of_recorded,
+                time_from=time_from,
+                time_to=time_to,
             )
 
         if session is not None:
@@ -1350,6 +1503,12 @@ def _keyword_fallback(
                 stmt = (
                     select(MemoryItem.id)
                     .where(MemoryItem.status == "active")
+                    .where(
+                        or_(
+                            MemoryItem.lifecycle_status.is_(None),
+                            MemoryItem.lifecycle_status != "retired",
+                        )
+                    )
                     .where(or_(*conditions))
                 )
                 if principal:
@@ -1478,7 +1637,9 @@ def _keyword_fallback(
 
     def _items_cb(s):
         stmt = select(MemoryItem).where(
-            MemoryItem.id.in_(list(candidate_ids)), MemoryItem.status == "active"
+            MemoryItem.id.in_(list(candidate_ids)),
+            MemoryItem.status == "active",
+            or_(MemoryItem.lifecycle_status.is_(None), MemoryItem.lifecycle_status != "retired"),
         )
         if not bool(getattr(principal, "is_admin", False)) and not _is_system_viewer(principal):
             viewer = getattr(principal, "user_id", None) or "default"
@@ -1527,7 +1688,8 @@ def _keyword_fallback(
     # 同袍（ADR-0058）：显式过滤 shared_scope
     if shared_scope and shared_scope != "all":
         items = [m for m in items if getattr(m, "shared_scope", "private") == shared_scope]
-    items = _chronos_filter(items, as_of=as_of)
+    if as_of is not None or time_from is None or time_to is None:
+        items = _chronos_filter(items, as_of=as_of)
     from lantai.retrieval.temporal import temporal_view_filter
 
     items, _temporal_explain = temporal_view_filter(
@@ -1643,8 +1805,11 @@ def _keyword_fallback(
                 "decay_class": decay_class_name,
                 "decay_multiplier": round(_age_multiplier(m), 4),
             }
+            if m.id in _temporal_explain:
+                breakdowns[m.id]["temporal"] = _temporal_explain[m.id]
 
-    scored = _apply_supersedes_order(scored, breakdowns, params=p, session=session)
+    if as_of is None and not (time_from is not None and time_to is not None):
+        scored = _apply_supersedes_order(scored, breakdowns, params=p, session=session)
     scored.sort(key=lambda x: x[0], reverse=True)
     results = []
     for s, m in scored[:top_k]:
@@ -1658,7 +1823,15 @@ def _keyword_fallback(
             item["explain"] = breakdowns.get(m.id)
         results.append(item)
     _attach_wanbi_facts(
-        results, query, session=session, principal=principal, as_of=as_of, allowed_lanes=lanes
+        results,
+        query,
+        session=session,
+        principal=principal,
+        as_of=as_of,
+        allowed_lanes=lanes,
+        as_of_recorded=as_of_recorded,
+        time_from=time_from,
+        time_to=time_to,
     )
 
     if trace:

@@ -24,10 +24,12 @@ from typing import TYPE_CHECKING, Any
 
 from sqlmodel import Session, select
 
-from lantai.core.acl import SYSTEM_VIEWER
+from lantai.core.acl import SYSTEM_VIEWER, Principal, memory_is_visible
 from lantai.core.logger import loggable, logger
+from lantai.core.time import utcnow
 from lantai.llm.fence import wrap_as_data
 from lantai.models.tables import CognitiveRole, FailureRecord, LifecycleStatus, MemoryItem
+from lantai.retrieval.temporal import _ensure_utc
 
 if TYPE_CHECKING:
     pass
@@ -91,10 +93,51 @@ class RunwuEngine:
         max_failures: int = 1,
         max_probes: int = 1,
         char_budget: int | None = None,
+        principal: Principal | None = None,
     ) -> RunwuSummary:
         """从存储中提取关键规则、历史教训与求证探针，生成认知摘要。"""
         budget = char_budget if char_budget is not None else self.default_char_budget
         session, should_close = self._get_session()
+        scope = principal or Principal(user_id=user_id, tenant_id=tenant_id)
+        user_id = scope.user_id
+        tenant_id = scope.tenant_id
+        viewer = user_id if (isinstance(user_id, str) and user_id.strip()) else "default"
+        now = utcnow()
+
+        def _visible_memory(item: MemoryItem) -> bool:
+            if item.status != "active" or item.lifecycle_status in (
+                LifecycleStatus.SUPERSEDED,
+                LifecycleStatus.RETIRED,
+            ):
+                return False
+            if item.valid_from is not None and _ensure_utc(item.valid_from) > now:
+                return False
+            if scope.is_admin or viewer == SYSTEM_VIEWER:
+                return True
+            if not memory_is_visible(
+                scope,
+                user_id=item.user_id,
+                tenant_id=item.tenant_id,
+                lane=item.lane,
+                allowed_lanes=scope.allowed_lanes,
+            ):
+                return False
+            if (
+                scope.agent_id
+                and item.agent_id not in (None, scope.agent_id)
+                and item.shared_scope != "swarm_shared"
+            ):
+                return False
+            if item.federation_id is not None:
+                return bool(
+                    scope.federation_id
+                    and scope.tenant_id
+                    and scope.user_id
+                    and item.federation_id == scope.federation_id
+                    and item.tenant_id == scope.tenant_id
+                    and item.user_id == scope.user_id
+                )
+            return True
 
         raw_rules: list[tuple[MemoryItem, str]] = []
         raw_failures: list[str] = []
@@ -115,14 +158,13 @@ class RunwuEngine:
                 stmt = stmt.where(MemoryItem.tenant_id == tenant_id)
             # 票 57：user_id 缺省（MCP 无身份）收敛 "default"——规则不再跨用户
             # 全表拉取；显式系统身份全表（acl.py 立法语义，worker 刻意）。
-            viewer = user_id if (isinstance(user_id, str) and user_id.strip()) else "default"
             if viewer != SYSTEM_VIEWER:
                 stmt = stmt.where((MemoryItem.user_id == viewer) | (MemoryItem.user_id.is_(None)))
 
             items = session.exec(stmt).all()
             scored_items = []
             for item in items:
-                if item.lifecycle_status == LifecycleStatus.RETIRED:
+                if not _visible_memory(item):
                     continue
                 score = (
                     self._calculate_relevance(item.content, task) + (item.confidence or 0.8) * 0.5
@@ -182,6 +224,7 @@ class RunwuEngine:
                         user_id=user_id,
                         query=task,
                         limit=max_probes,
+                        memory_filter=_visible_memory,
                     )
                     prompts = tanyi.generate_clarification_prompts(probes)
                     for p in prompts[:max_probes]:

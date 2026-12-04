@@ -16,6 +16,10 @@ from __future__ import annotations
 
 import base64
 import urllib.parse
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from lantai.core.acl import Principal
 
 
 def _rid(item) -> str | None:
@@ -33,6 +37,7 @@ def build_cognitive_summary(
     tenant_id: str | None = None,
     max_probes: int = 1,
     char_budget: int = 350,
+    principal: Principal | None = None,
 ) -> str:
     """
     根据 task 描述生成自适应认知摘要字符串（纯文本，基于润物 RunwuEngine）。
@@ -57,6 +62,7 @@ def build_cognitive_summary(
                 max_failures=max_failures,
                 max_probes=max_probes,
                 char_budget=char_budget,
+                principal=principal,
             )
             return engine.format_compact(summary, budget=char_budget)
     except Exception:
