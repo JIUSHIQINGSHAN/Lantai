@@ -10,12 +10,13 @@ GET  /cognitive/context/prompt - 返回供 Agent 使用的 Markdown 认知上下
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlmodel import Session
 
 from lantai.cognition.context import CognitiveContextBuilder
 from lantai.cognition.reflection import ReflectionEngine
+from lantai.core.acl import validate_optional_namespace
 from lantai.core.auth import get_current_user
 from lantai.core.ids import new_id
 from lantai.core.logger import logger
@@ -197,6 +198,8 @@ def cognitive_context(
     top_k: int = Query(12, ge=1, le=100),
     db: Session = Depends(get_session_dep),
     ctx=Depends(get_current_user),
+    namespace: str | None = None,
+    request: Request = None,
 ) -> dict:
     """
     返回结构化认知上下文（7 切面 JSON）：
@@ -204,7 +207,15 @@ def cognitive_context(
 
     Agent 不再接收扁平的 Memory 列表，而是接收具有角色语义的分层上下文。
     """
-    builder = CognitiveContextBuilder(db, principal=ctx)
+    if request is not None:
+        # 结构化上下文已落实当前视图；独立摘要不能绕回被排除的主张。
+        request.state.suppress_cognitive_summary = True
+        request.state.cognitive_summary_principal = ctx
+    try:
+        namespace = validate_optional_namespace(namespace)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    builder = CognitiveContextBuilder(db, principal=ctx, namespace=namespace)
     ctx = builder.build(task=task, top_k=top_k)
     return {
         "task": ctx.task,
@@ -225,11 +236,20 @@ def cognitive_context_prompt(
     top_k: int = Query(12, ge=1, le=100),
     db: Session = Depends(get_session_dep),
     ctx=Depends(get_current_user),
+    namespace: str | None = None,
+    request: Request = None,
 ) -> dict:
     """
     返回供 Agent system prompt 使用的 Markdown 格式认知上下文。
     """
-    builder = CognitiveContextBuilder(db, principal=ctx)
+    if request is not None:
+        request.state.suppress_cognitive_summary = True
+        request.state.cognitive_summary_principal = ctx
+    try:
+        namespace = validate_optional_namespace(namespace)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    builder = CognitiveContextBuilder(db, principal=ctx, namespace=namespace)
     ctx = builder.build(task=task, top_k=top_k)
     return {"task": ctx.task, "prompt": ctx.to_prompt()}
 

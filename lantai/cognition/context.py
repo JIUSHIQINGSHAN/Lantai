@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 import jieba
 from sqlmodel import Session, select
 
-from lantai.core.acl import viewer_of
+from lantai.core.acl import is_system_viewer, validate_optional_namespace, viewer_of
 from lantai.core.settings import settings
 from lantai.models.tables import CognitiveRole, FailureRecord, LifecycleStatus, MemoryItem
 
@@ -700,15 +700,15 @@ class CognitiveContextBuilder:
     调用方身份），按 `"default"` 收敛。
     """
 
-    def __init__(self, db: Session, *, principal=None):
+    def __init__(self, db: Session, *, principal=None, namespace: str | None = None):
         self.db = db
         self.principal = principal
+        self.namespace = validate_optional_namespace(namespace)
 
     def _owned_memory_stmt(self):
         """带归属与状态条件的 MemoryItem 查询（票 .scratch/readside-gaps/03）。
 
-        判据复用 `work_item_service._viewer_of`（同一仓里已有现成的，
-        不另写一份——票 01 的既有决定），但**可见性口径与票 01/02 刻意
+        判据复用 `core.acl.viewer_of`，但**可见性口径与票 01/02 刻意
         分歧**：这里是 `user_id == viewer OR user_id IS NULL`。
 
         分歧的理由是部署事实，不是偏好：真实库 `memoryitem` 650 行里
@@ -732,19 +732,37 @@ class CognitiveContextBuilder:
         superseded_by 非空且新值在场」，这里无条件排除（DDL NOT NULL
         DEFAULT 'active'，无 NULL 误杀面）。排序与七切面分流不动。
 
-        admin/system 全权（不走本函数的归属半边）。
+        WP1：已绑定的 tenant/agent 与主搜索一致；显式 namespace 和授权泳道
+        是独立 AND 条件，admin/system 也不能跳过。retired 按模型中
+        “退役等同归档”的定义退出当前上下文，保留 weakened。
         """
-        from lantai.services.work_item_service import _viewer_of
-
         stmt = select(MemoryItem).where(
             MemoryItem.status == "active",
-            MemoryItem.lifecycle_status != LifecycleStatus.SUPERSEDED,
+            MemoryItem.lifecycle_status.not_in(
+                [LifecycleStatus.SUPERSEDED, LifecycleStatus.RETIRED]
+            ),
         )
+        if self.namespace is not None:
+            stmt = stmt.where(MemoryItem.namespace == self.namespace)
         principal = self.principal
-        if principal is not None and bool(getattr(principal, "is_admin", False)):
+        lanes = getattr(principal, "allowed_lanes", None)
+        if lanes is not None:
+            stmt = stmt.where(MemoryItem.lane.in_(lanes))
+        if bool(getattr(principal, "is_admin", False)) or is_system_viewer(principal):
             return stmt
-        viewer = _viewer_of(principal)
-        return stmt.where((MemoryItem.user_id == viewer) | (MemoryItem.user_id.is_(None)))
+        viewer = viewer_of(principal)
+        stmt = stmt.where((MemoryItem.user_id == viewer) | (MemoryItem.user_id.is_(None)))
+        tenant = getattr(principal, "tenant_id", None)
+        if tenant:
+            stmt = stmt.where((MemoryItem.tenant_id == tenant) | (MemoryItem.tenant_id.is_(None)))
+        agent = getattr(principal, "agent_id", None)
+        if agent:
+            stmt = stmt.where(
+                (MemoryItem.agent_id == agent)
+                | (MemoryItem.agent_id.is_(None))
+                | (MemoryItem.shared_scope == "swarm_shared")
+            )
+        return stmt
 
     @staticmethod
     def _task_relevance(content: str, task: str, task_words: set[str] | None = None) -> float:
@@ -777,6 +795,9 @@ class CognitiveContextBuilder:
 
         # 1. 拉取归属范围内的 MemoryItem，按综合分（task_relevance + confidence）排序
         memories = self.db.exec(self._owned_memory_stmt()).all()
+        from lantai.retrieval.hybrid import _chronos_filter
+
+        memories = _chronos_filter(memories)
 
         # 任务词集只算一次（原实现每条记忆重切一遍 task，见 `_task_relevance`）
         task_words = _relevant_tokens(task)
@@ -828,12 +849,22 @@ class CognitiveContextBuilder:
         # 不冒充最新）；top_k 拒绝语义已在 build() 入口先验。
         failures_stmt = select(FailureRecord)
         principal = self.principal
-        if not (principal is not None and bool(getattr(principal, "is_admin", False))):
+        if not (bool(getattr(principal, "is_admin", False)) or is_system_viewer(principal)):
             viewer = viewer_of(principal)
             failures_stmt = failures_stmt.where(
                 (FailureRecord.user_id == viewer) | (FailureRecord.user_id.is_(None))
             )
-        failures = self.db.exec(failures_stmt).all()
+            tenant = getattr(principal, "tenant_id", None)
+            if tenant:
+                failures_stmt = failures_stmt.where(
+                    (FailureRecord.tenant_id == tenant) | (FailureRecord.tenant_id.is_(None))
+                )
+        # FailureRecord 没有 namespace/lane/agent，不能替它推定细分归属。
+        lanes = getattr(principal, "allowed_lanes", None)
+        agent = getattr(principal, "agent_id", None)
+        failures = []
+        if self.namespace is None and lanes is None and agent is None:
+            failures = self.db.exec(failures_stmt).all()
         # NULL created_at 沉底（created_at 有 default_factory，实践中难触达；
         # 边角防御：min 表示「最旧」，reverse 后排最后）
         failures.sort(key=lambda f: f.created_at or datetime.min.replace(tzinfo=UTC), reverse=True)

@@ -7,6 +7,48 @@
 """
 
 
+def _top_k_ids(result_ids: list[str] | tuple[str, ...] | None, k: int) -> list[str]:
+    """Return the first ``k`` result slots, preserving duplicate slots."""
+    if not result_ids or k <= 0:
+        return []
+    return list(result_ids[:k])
+
+
+def precision_at_k(
+    result_ids: list[str] | tuple[str, ...] | None,
+    relevant_ids: set[str] | list[str] | tuple[str, ...],
+    k: int,
+) -> float:
+    """Precision at ``k`` for an independently judged set of relevant IDs."""
+    top_ids = _top_k_ids(result_ids, k)
+    if not top_ids:
+        return 0.0
+    hits = len(set(top_ids) & set(relevant_ids))
+    return hits / len(top_ids)
+
+
+def recall_at_k(
+    result_ids: list[str] | tuple[str, ...] | None,
+    relevant_ids: set[str] | list[str] | tuple[str, ...],
+    k: int,
+) -> float:
+    """Recall at ``k`` for an independently judged set of relevant IDs."""
+    gold = set(relevant_ids)
+    if not gold:
+        return 0.0
+    top_ids = _top_k_ids(result_ids, k)
+    return len(set(top_ids) & gold) / len(gold)
+
+
+def candidate_recall_at_k(
+    candidate_ids: list[str] | tuple[str, ...] | None,
+    relevant_ids: set[str] | list[str] | tuple[str, ...],
+    k: int,
+) -> float:
+    """Recall in the bounded pre-rerank pool (at most ``2 * k`` candidates)."""
+    return recall_at_k(candidate_ids, relevant_ids, max(0, 2 * k))
+
+
 def zero_result_rate(per_query: list[dict]) -> float:
     """零结果查询占比：result_ids 为空的查询数 / 总查询数。"""
     if not per_query:

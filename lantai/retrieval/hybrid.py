@@ -1,5 +1,6 @@
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, timedelta
 from typing import Any
@@ -7,18 +8,20 @@ from typing import Any
 from sqlalchemy import or_
 from sqlmodel import select
 
-from lantai.core.acl import vector_owner_filter
+from lantai.core.acl import validate_optional_namespace, vector_owner_filter
 from lantai.core.logger import logger
 from lantai.core.settings import settings
 from lantai.core.time import utcnow
 from lantai.llm.client import embed
 from lantai.models.tables import MemoryEdge, MemoryItem
 from lantai.retrieval.errsig import extract_error_signatures, signature_bonus
-from lantai.retrieval.intent import classify_intent
+from lantai.retrieval.intent import build_query_plan, classify_intent
 from lantai.retrieval.reranker import rerank
 from lantai.storage import db
 from lantai.storage.fts import search_fts, search_fts_bm25
 from lantai.storage.vector_store import get_vector_store
+
+_EMBEDDING_UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -417,6 +420,7 @@ def hybrid_search(
     shared_scope: str | None = None,
     enable_shiyi: bool = False,
     budget_s: float | None = None,
+    namespace: str | None = None,
 ) -> list[dict] | tuple[list[dict], list[dict]]:
     """混合检索：向量 + BM25 + 衰减（支持辨域 ADR-0034 domain 过滤与拾遗零召回自适应补救 ADR-0076）。
 
@@ -451,13 +455,24 @@ def hybrid_search(
     那是 15 号票**刻意**写的通用契约。判据同 10 号票：
     **不动承重墙，在调用方收敛**——worker 直调它仍全表，本路径被收窄。
     """
+    namespace = validate_optional_namespace(namespace)
     principal = _converge_principal(principal)
+    authorized_lanes = getattr(principal, "allowed_lanes", None)
+    if authorized_lanes is not None:
+        lanes = (
+            [lane for lane in lanes if lane in authorized_lanes]
+            if lanes
+            else list(authorized_lanes)
+        )
+        if not lanes:
+            return ([], []) if trace else []
     effective_params = params or RetrievalParams.from_overrides(param_overrides)
     if layer is not None:
         effective_params = RetrievalParams.from_overrides(
             {**effective_params.__dict__, "hierarchical_layer": layer}
         )
-    return _hybrid_search_impl(
+    search_impl = _lightmem_search_impl if settings.LIGHTMEM_SEARCH_ENABLED else _hybrid_search_impl
+    result = search_impl(
         query,
         top_k,
         memory_types,
@@ -476,7 +491,45 @@ def hybrid_search(
         shared_scope=shared_scope,
         enable_shiyi=enable_shiyi,
         budget_s=budget_s,
+        namespace=namespace,
     )
+    results = result[0] if isinstance(result, tuple) else result
+    successor_ids = {
+        memory["superseded_by"]
+        for item in results
+        if isinstance(memory := item.get("memory"), dict) and memory.get("superseded_by")
+    }
+    if successor_ids:
+        visible_successors = {
+            memory.id
+            for memory in _load_scoped_items(
+                successor_ids,
+                memory_types=memory_types,
+                lanes=lanes,
+                domain=domain,
+                shared_scope=shared_scope,
+                as_of=as_of,
+                time_from=time_from,
+                time_to=time_to,
+                as_of_recorded=as_of_recorded,
+                params=effective_params,
+                principal=principal,
+                session=session,
+                namespace=namespace,
+            )
+        }
+        hidden_successors = successor_ids - visible_successors
+        current_view = all(value is None for value in (as_of, time_from, time_to, as_of_recorded))
+        for index, item in enumerate(results):
+            memory = item.get("memory")
+            if isinstance(memory, dict) and memory.get("superseded_by") in hidden_successors:
+                if current_view:
+                    from lantai.retrieval.supersede import _apply_supersede_guard
+
+                    # Preserve the history marker before hiding its correction link.
+                    item = _apply_supersede_guard([item], query)[0]
+                results[index] = {**item, "memory": {**item["memory"], "superseded_by": None}}
+    return result
 
 
 def _remedy_contract_conflict(
@@ -489,25 +542,432 @@ def _remedy_contract_conflict(
     as_of_recorded,
     shared_scope,
     principal,
+    namespace=None,
 ) -> bool:
     """调用方契约是零召回兜底（拾遗）兑现不了的 ⇒ 不许唤醒兜底（评审 N-01 修法后半句，票 05 续32）。
 
-    兜底只拿得到 `query/domain/limit`：子串匹配不分类型、不看 lane/scope、没有
+    兜底只拿得到 `query/domain/limit`：子串匹配不分类型、不看显式 lane/scope、没有
     时效视图；principal=None 时引擎 ACL 放行一切行。实测（`.scratch/gate/r41_probe2.py`）：
     默认档 verbatim 被兜底捞回、as_of 历史视图下兜底照样召回、lanes=['meeting']
     召出 lane=coding 的行——主流水线施加的契约，兜底一条都不带。宁 miss 不脏召：
-    这些参数在场时零召回就如实返空。
+    这些参数在场时零召回就如实返空。主体自身的授权泳道不算额外查询限制，
+    补救结果还须经主搜索的权威水化校验，不能只信引擎自身的权限规则。
     """
+    authorized_lanes = getattr(principal, "allowed_lanes", None)
+    extra_lane_scope = bool(lanes) and (
+        authorized_lanes is None or set(lanes) != set(authorized_lanes)
+    )
     return bool(
         memory_types
-        or lanes
+        or extra_lane_scope
         or shared_scope
         or as_of is not None
         or time_from is not None
         or time_to is not None
         or as_of_recorded is not None
         or principal is None
+        or namespace is not None
     )
+
+
+def _load_scoped_items(
+    memory_ids: set[str] | list[str],
+    *,
+    memory_types: list[str] | None,
+    lanes: list[str] | None,
+    domain: str | None,
+    shared_scope: str | None,
+    as_of,
+    time_from,
+    time_to,
+    as_of_recorded,
+    params: RetrievalParams,
+    principal,
+    session,
+    namespace: str | None = None,
+) -> list[MemoryItem]:
+    """Load active memories and apply the main search's scope/temporal filters.
+
+    Graph expansion and any other auxiliary channel must rehydrate candidate IDs
+    through this function instead of trusting upstream content. Keeping one
+    implementation makes lane/tenant/agent/domain/shared-scope/status/time
+    behavior identical for every retrieval channel.
+    """
+    ids = [memory_id for memory_id in memory_ids if memory_id]
+    if not ids:
+        return []
+
+    def _query_items(s):
+        statement = (
+            select(MemoryItem).where(MemoryItem.id.in_(ids)).where(MemoryItem.status == "active")
+        )
+        if namespace is not None:
+            statement = statement.where(MemoryItem.namespace == namespace)
+        authorized_lanes = getattr(principal, "allowed_lanes", None)
+        if authorized_lanes is not None:
+            statement = statement.where(MemoryItem.lane.in_(authorized_lanes))
+        if not bool(getattr(principal, "is_admin", False)) and not _is_system_viewer(principal):
+            viewer = getattr(principal, "user_id", None) or "default"
+            statement = statement.where(
+                or_(MemoryItem.user_id == viewer, MemoryItem.user_id.is_(None))
+            )
+            if getattr(principal, "tenant_id", None):
+                statement = statement.where(
+                    or_(
+                        MemoryItem.tenant_id == principal.tenant_id,
+                        MemoryItem.tenant_id.is_(None),
+                    )
+                )
+            if getattr(principal, "agent_id", None):
+                statement = statement.where(
+                    or_(
+                        MemoryItem.agent_id == principal.agent_id,
+                        MemoryItem.agent_id.is_(None),
+                        MemoryItem.shared_scope == "swarm_shared",
+                    )
+                )
+        return s.exec(statement).all()
+
+    if session is not None:
+        items = _query_items(session)
+    else:
+        with db.get_session() as s:
+            items = _query_items(s)
+
+    if memory_types:
+        items = [m for m in items if m.memory_type in memory_types]
+    elif not params.verbatim_in_recall:
+        items = [m for m in items if m.memory_type != "verbatim"]
+    if lanes:
+        items = [m for m in items if m.lane in lanes]
+    if domain and domain != "all":
+        items = [m for m in items if getattr(m, "domain", "user") == domain]
+    if shared_scope and shared_scope != "all":
+        items = [m for m in items if getattr(m, "shared_scope", "private") == shared_scope]
+
+    items = _chronos_filter(items, as_of=as_of)
+    from lantai.retrieval.temporal import temporal_view_filter
+
+    items, _temporal_explain = temporal_view_filter(
+        items,
+        as_of=as_of,
+        time_from=time_from,
+        time_to=time_to,
+        as_of_recorded=as_of_recorded,
+        strict=params.temporal_asof_strict,
+        fuzzy_penalty=params.temporal_fuzzy_penalty,
+    )
+    return items
+
+
+def _scoped_remedy_search(
+    query: str,
+    top_k: int,
+    *,
+    domain: str | None,
+    lanes: list[str] | None,
+    principal: Any,
+    session: Any,
+    params: RetrievalParams,
+) -> list[dict]:
+    """Recheck remedy candidates with the main search's authoritative scope."""
+    from lantai.cognition.shiyi import ShiyiEngine
+
+    results = ShiyiEngine(session=session, principal=principal).remedy_search_pipeline(
+        query=query,
+        domain=domain or "all",
+        allow_domain_relax=True,
+        limit=top_k,
+    )
+    visible_ids = {
+        memory.id
+        for memory in _load_scoped_items(
+            [result["memory"]["id"] for result in results],
+            memory_types=None,
+            lanes=lanes,
+            # Domain relaxation is part of the existing remedy contract.
+            domain=None,
+            shared_scope=None,
+            as_of=None,
+            time_from=None,
+            time_to=None,
+            as_of_recorded=None,
+            params=params,
+            principal=principal,
+            session=session,
+        )
+    }
+    return [result for result in results if result["memory"]["id"] in visible_ids]
+
+
+def _lightmem_search_impl(
+    query: str,
+    top_k: int,
+    memory_types: list[str] | None,
+    lanes: list[str] | None,
+    use_rerank: bool,
+    trace: bool,
+    explain: bool,
+    *,
+    domain: str | None,
+    session: Any,
+    params: RetrievalParams,
+    principal,
+    as_of=None,
+    time_from=None,
+    time_to=None,
+    as_of_recorded=None,
+    shared_scope: str | None = None,
+    enable_shiyi: bool = False,
+    budget_s: float | None = None,
+    namespace: str | None = None,
+) -> list[dict] | tuple[list[dict], list[dict]]:
+    """Run bounded hypothesis recalls, dedupe to 2K, then rerank once on the raw query."""
+    started = time.perf_counter()
+    plan_timeout = None
+    if budget_s is not None:
+        plan_timeout = max(
+            0.05,
+            min(
+                float(settings.LIGHTMEM_QUERY_PLAN_TIMEOUT),
+                max(0.05, budget_s - (time.perf_counter() - started)),
+            ),
+        )
+    plan = build_query_plan(query, timeout=plan_timeout)
+    intent_info = {
+        "intent": plan.get("intent", settings.DEFAULT_INTENT),
+        "candidate_n": plan.get(
+            "candidate_n", settings.INTENT_CANDIDATE_SIZES.get(settings.DEFAULT_INTENT, 10)
+        ),
+    }
+    hypotheses = plan.get("hypotheses")
+    if not isinstance(hypotheses, list):
+        hypotheses = [query]
+    normalized_hypotheses: list[str] = []
+    seen_hypotheses: set[str] = set()
+    for value in [query, *hypotheses]:
+        if not isinstance(value, str):
+            continue
+        value = value.strip()
+        if value and value not in seen_hypotheses:
+            normalized_hypotheses.append(value)
+            seen_hypotheses.add(value)
+        if len(normalized_hypotheses) >= max(1, settings.LIGHTMEM_MAX_HYPOTHESES):
+            break
+    if not normalized_hypotheses:
+        normalized_hypotheses = [query]
+
+    pool_limit = max(0, 2 * top_k)
+    if pool_limit == 0:
+        return ([], []) if trace else []
+
+    # One batch embedding keeps the model-call count fixed as hypotheses increase.
+    embeddings: list[Any] = [None] * len(normalized_hypotheses)
+    try:
+        if budget_s is None:
+            embeddings = embed(normalized_hypotheses)
+        else:
+            embed_timeout = max(0.05, budget_s - (time.perf_counter() - started))
+            embeddings = embed(normalized_hypotheses, timeout=embed_timeout)
+        if len(embeddings) != len(normalized_hypotheses):
+            raise ValueError("embedding batch length does not match query plan")
+    except Exception as exc:
+        logger.warning("LightMem query embedding failed; using keyword recall: %s", exc)
+        embeddings = [None] * len(normalized_hypotheses)
+
+    recall_started = time.perf_counter()
+
+    def _recall_one(index: int) -> list[dict]:
+        return _hybrid_search_impl(
+            normalized_hypotheses[index],
+            top_k=pool_limit,
+            memory_types=memory_types,
+            lanes=lanes,
+            use_rerank=False,
+            trace=False,
+            explain=explain,
+            domain=domain,
+            session=session,
+            params=params,
+            principal=principal,
+            as_of=as_of,
+            time_from=time_from,
+            time_to=time_to,
+            as_of_recorded=as_of_recorded,
+            shared_scope=shared_scope,
+            enable_shiyi=enable_shiyi,
+            budget_s=budget_s,
+            intent_info=intent_info,
+            query_embedding=embeddings[index],
+            namespace=namespace,
+        )
+
+    if session is None and len(normalized_hypotheses) > 1:
+        with ThreadPoolExecutor(max_workers=len(normalized_hypotheses)) as executor:
+            per_query_results = list(executor.map(_recall_one, range(len(normalized_hypotheses))))
+    else:
+        per_query_results = [_recall_one(index) for index in range(len(normalized_hypotheses))]
+
+    # Each existing search path has already applied its ACL, lane/domain and time
+    # filters. Merge only these hydrated results, keeping the strongest score per ID.
+    by_memory_id: dict[str, dict] = {}
+    for results in per_query_results:
+        for result in results:
+            memory = result.get("memory") or {}
+            memory_id = memory.get("id")
+            if not memory_id:
+                continue
+            current = by_memory_id.get(memory_id)
+            if current is None or result.get("score", 0.0) > current.get("score", 0.0):
+                by_memory_id[memory_id] = result
+    query_candidates = sorted(
+        by_memory_id.values(), key=lambda result: result.get("score", 0.0), reverse=True
+    )
+
+    if settings.LIGHTMEM_GRAPH_ENABLED and query_candidates:
+        from lantai.retrieval.graph_retriever import one_hop_neighbor_ids
+        from lantai.retrieval.hierarchical import classify_memory_layer, filter_and_resolve_layer
+
+        seed_candidates = query_candidates[:pool_limit]
+        seed_scores = {item["memory"]["id"]: item.get("score", 0.0) for item in seed_candidates}
+        graph_links = one_hop_neighbor_ids(
+            list(seed_scores),
+            min_edge_conf=0.5,
+            max_neighbors=pool_limit,
+            session=session,
+            principal=principal,
+            as_of_recorded=as_of_recorded,
+        )
+        link_by_neighbor = {link["memory_id"]: link for link in graph_links}
+        graph_ids = set(link_by_neighbor) - set(by_memory_id)
+        graph_items = _load_scoped_items(
+            graph_ids,
+            memory_types=memory_types,
+            lanes=lanes,
+            domain=domain,
+            shared_scope=shared_scope,
+            as_of=as_of,
+            time_from=time_from,
+            time_to=time_to,
+            as_of_recorded=as_of_recorded,
+            params=params,
+            principal=principal,
+            session=session,
+            namespace=namespace,
+        )
+        graph_items, _ = filter_and_resolve_layer(graph_items, query, params)
+        for memory in graph_items:
+            link = link_by_neighbor[memory.id]
+            confidence = float(link["edge_confidence"])
+            score = seed_scores.get(link["via_memory_id"], 0.0) * confidence * 0.9
+            if score <= 0:
+                score = float(params.w_decay) * float(memory.decay_score) * confidence
+            by_memory_id[memory.id] = {
+                "score": score,
+                "score_mode": "graph",
+                "memory": memory.model_dump(mode="json"),
+                "document": memory.content,
+                "layer": classify_memory_layer(memory),
+            }
+
+    candidates = sorted(
+        by_memory_id.values(), key=lambda result: result.get("score", 0.0), reverse=True
+    )[:pool_limit]
+
+    trace_steps = []
+    if trace:
+        trace_steps.extend(
+            [
+                {
+                    "step": "lightmem_plan",
+                    "elapsed_ms": round((recall_started - started) * 1000, 1),
+                    "candidate_count": len(normalized_hypotheses),
+                    "score_range": None,
+                },
+                {
+                    "step": "lightmem_recall",
+                    "elapsed_ms": round((time.perf_counter() - recall_started) * 1000, 1),
+                    "candidate_count": len(candidates),
+                    "score_range": None,
+                },
+            ]
+        )
+
+    if use_rerank and params.reranker_enabled and candidates:
+        documents = [item["document"] for item in candidates]
+        rerank_timeout = (
+            max(0.05, budget_s - (time.perf_counter() - started)) if budget_s is not None else None
+        )
+        rerank_started = time.perf_counter()
+        reranked = rerank(query, documents, top_k, timeout=rerank_timeout)
+        by_index = {index: item for index, item in enumerate(candidates)}
+        by_document: dict[str, list[dict]] = {}
+        for item in candidates:
+            by_document.setdefault(item["document"], []).append(item)
+        ordered = []
+        seen_memory_ids: set[str] = set()
+        for entry in reranked:
+            index = entry.get("index")
+            candidate = (
+                by_index.get(index)
+                if isinstance(index, int) and not isinstance(index, bool)
+                else None
+            )
+            if candidate is None:
+                matches = by_document.get(entry.get("document"), [])
+                candidate = matches.pop(0) if matches else None
+            if candidate is not None:
+                memory_id = candidate.get("memory", {}).get("id")
+                if not memory_id or memory_id in seen_memory_ids:
+                    continue
+                seen_memory_ids.add(memory_id)
+                ranked = dict(candidate)
+                ranked["score"] = entry.get("score", candidate.get("score", 0.0))
+                ranked["score_mode"] = "reranker"
+                ordered.append(ranked)
+        candidates = ordered if ordered else candidates[:top_k]
+        if trace:
+            trace_steps.append(
+                {
+                    "step": "reranker",
+                    "time_ms": round((time.perf_counter() - rerank_started) * 1000, 2),
+                    "model": settings.RERANKER_MODEL,
+                    "scores": [item["score"] for item in ordered],
+                }
+            )
+    if candidates:
+        candidate_by_id = {item["memory"]["id"]: item for item in candidates}
+        scored = [
+            (item.get("score", 0.0), MemoryItem.model_validate(item["memory"]))
+            for item in candidates
+        ]
+        ordered = _apply_supersedes_order(scored, params=params, session=session)
+        candidates = [
+            {**candidate_by_id[memory.id], "score": score}
+            for score, memory in ordered
+            if memory.id in candidate_by_id
+        ]
+        candidates = candidates[:top_k]
+        _attach_wanbi_facts(
+            candidates,
+            query,
+            session=session,
+            principal=principal,
+            as_of=as_of,
+            memory_types=memory_types,
+            lanes=lanes,
+            domain=domain,
+            shared_scope=shared_scope,
+            namespace=namespace,
+            time_from=time_from,
+            time_to=time_to,
+            as_of_recorded=as_of_recorded,
+            params=params,
+        )
+
+    if trace:
+        return candidates, trace_steps
+    return candidates
 
 
 def _hybrid_search_impl(
@@ -529,6 +989,9 @@ def _hybrid_search_impl(
     shared_scope: str | None = None,
     enable_shiyi: bool = False,
     budget_s: float | None = None,
+    intent_info: dict | None = None,
+    query_embedding: Any = _EMBEDDING_UNSET,
+    namespace: str | None = None,
 ) -> list[dict] | tuple[list[dict], list[dict]]:
     p = params or RetrievalParams()
     trace_steps = []
@@ -544,10 +1007,11 @@ def _hybrid_search_impl(
     # mock 这个函数，多一个关键字即 TypeError（与 shell_hook 的
     # `test_unconfigured_call_keeps_legacy_signature` 同一纪律——首版无条件
     # 传 timeout= 打挂了 test_rerank_index_and_schema 两条用例）。
-    if budget_s is None:
-        intent_info = classify_intent(query)
-    else:
-        intent_info = classify_intent(query, timeout=max(0.05, budget_s * 0.25))
+    if intent_info is None:
+        if budget_s is None:
+            intent_info = classify_intent(query)
+        else:
+            intent_info = classify_intent(query, timeout=max(0.05, budget_s * 0.25))
     candidate_n = intent_info["candidate_n"]
     if trace:
         t1 = time.perf_counter()
@@ -582,7 +1046,12 @@ def _hybrid_search_impl(
         # embed([query]) 调用——评测替身 embed_for_eval、各测试的 _hash_embed
         # 等单参实现被 patch 到 hybrid.embed 上，无条件传 timeout=None 会让它们
         # TypeError，被下面的 except 吞掉后静默退化为纯关键词检索（v0.65 回归）。
-        qv = (embed([query], timeout=budget_s) if budget_s is not None else embed([query]))[0]
+        if query_embedding is _EMBEDDING_UNSET:
+            qv = (embed([query], timeout=budget_s) if budget_s is not None else embed([query]))[0]
+        elif query_embedding is None:
+            raise RuntimeError("batched query embedding unavailable")
+        else:
+            qv = query_embedding
         vector_store = get_vector_store()
         vector_results = vector_store.search(
             qv, top_k=fetch_n, filters=filters if filters else None
@@ -628,6 +1097,7 @@ def _hybrid_search_impl(
             as_of_recorded=as_of_recorded,
             shared_scope=shared_scope,
             enable_shiyi=enable_shiyi,
+            namespace=namespace,
         )
 
     # Step 3: FTS5 子串召回（ADR-0008）与 BM25 召回（F2 重构）
@@ -650,6 +1120,7 @@ def _hybrid_search_impl(
                     lanes=lanes,
                     domain=domain,
                     principal=principal,
+                    **({"namespace": namespace} if namespace is not None else {}),
                 )
             )
 
@@ -663,6 +1134,7 @@ def _hybrid_search_impl(
                 lanes=lanes,
                 domain=domain,
                 principal=principal,
+                **({"namespace": namespace} if namespace is not None else {}),
             )
 
         fts_bm25_results = _get_s(_search_fts_bm25_cb)
@@ -681,70 +1153,20 @@ def _hybrid_search_impl(
             return [], trace_steps
         return []
 
-    def _query_items(s):
-        stmt = (
-            select(MemoryItem)
-            .where(MemoryItem.id.in_(list(all_ids)))
-            .where(MemoryItem.status == "active")
-        )
-        # 最后一道归属过滤（票 `.scratch/mcp-identity-gaps/11`）：
-        # **这一层是"任一通道放行就进最终结果"的那个漏洞面**——
-        # 上面三条通道各自过滤，但并集之后若这里不再滤一次，
-        # 任一通道的漏就直通最终结果（fts-null-owner 票正是靠这一层
-        # 让"修好了"的假象过关）。同族做法（`fts.py` 两处 + `_like_cb`
-        # + 向量通道）就是每条读侧都补一遍，不依赖上游"应该已经滤过"。
-        #
-        # admin / SYSTEM_VIEWER 不滤（全表口径不搬家，见入口 docstring）。
-        # `OR IS NULL` 半边保命：真实库 636/657 行是 NULL 属主，
-        # 只写等值匹配等于单人部署下老记忆全体消失。
-        if not bool(getattr(principal, "is_admin", False)) and not _is_system_viewer(principal):
-            viewer = getattr(principal, "user_id", None) or "default"
-            stmt = stmt.where(or_(MemoryItem.user_id == viewer, MemoryItem.user_id.is_(None)))
-            if getattr(principal, "tenant_id", None):
-                stmt = stmt.where(
-                    or_(MemoryItem.tenant_id == principal.tenant_id, MemoryItem.tenant_id.is_(None))
-                )
-            # 同袍（ADR-0058）：Agent 私有隔离与公共知识殿堂放行
-            if getattr(principal, "agent_id", None):
-                stmt = stmt.where(
-                    or_(
-                        MemoryItem.agent_id == principal.agent_id,
-                        MemoryItem.agent_id.is_(None),
-                        MemoryItem.shared_scope == "swarm_shared",
-                    )
-                )
-        return s.exec(stmt).all()
-
-    if session is not None:
-        items = _query_items(session)
-    else:
-        with db.get_session() as s:
-            items = _query_items(s)
-
-    # 过滤 memory_types / lanes / domain
-    if memory_types:
-        items = [m for m in items if m.memory_type in memory_types]
-    elif not p.verbatim_in_recall:
-        items = [m for m in items if m.memory_type != "verbatim"]
-    if lanes:
-        items = [m for m in items if m.lane in lanes]
-    if domain and domain != "all":
-        items = [m for m in items if getattr(m, "domain", "user") == domain]
-    # 同袍（ADR-0058）：显式过滤 shared_scope
-    if shared_scope and shared_scope != "all":
-        items = [m for m in items if getattr(m, "shared_scope", "private") == shared_scope]
-
-    items = _chronos_filter(items, as_of=as_of)
-    from lantai.retrieval.temporal import temporal_view_filter
-
-    items, _temporal_explain = temporal_view_filter(
-        items,
+    items = _load_scoped_items(
+        all_ids,
+        memory_types=memory_types,
+        lanes=lanes,
+        domain=domain,
+        shared_scope=shared_scope,
         as_of=as_of,
         time_from=time_from,
         time_to=time_to,
         as_of_recorded=as_of_recorded,
-        strict=p.temporal_asof_strict,
-        fuzzy_penalty=p.temporal_fuzzy_penalty,
+        params=p,
+        principal=principal,
+        session=session,
+        namespace=namespace,
     )
 
     if trace:
@@ -772,17 +1194,18 @@ def _hybrid_search_impl(
                 as_of_recorded=as_of_recorded,
                 shared_scope=shared_scope,
                 principal=principal,
+                namespace=namespace,
             )
         ):
             try:
-                from lantai.cognition.shiyi import ShiyiEngine
-
-                shiyi_eng = ShiyiEngine(session=session, principal=principal)
-                remedy_results = shiyi_eng.remedy_search_pipeline(
-                    query=query,
-                    domain=domain or "all",
-                    allow_domain_relax=True,
-                    limit=top_k,
+                remedy_results = _scoped_remedy_search(
+                    query,
+                    top_k,
+                    domain=domain,
+                    lanes=lanes,
+                    principal=principal,
+                    session=session,
+                    params=p,
                 )
                 if remedy_results:
                     if trace:
@@ -970,7 +1393,22 @@ def _hybrid_search_impl(
                 if explain:
                     item["explain"] = breakdowns.get(m.id)
                 results.append(item)
-            _attach_wanbi_facts(results, query, session=session, principal=principal, as_of=as_of)
+            _attach_wanbi_facts(
+                results,
+                query,
+                session=session,
+                principal=principal,
+                as_of=as_of,
+                memory_types=memory_types,
+                lanes=lanes,
+                domain=domain,
+                shared_scope=shared_scope,
+                namespace=namespace,
+                time_from=time_from,
+                time_to=time_to,
+                as_of_recorded=as_of_recorded,
+                params=p,
+            )
             if trace:
                 t4 = time.perf_counter()
                 rr_scores = [r["score"] for r in reranked]
@@ -998,7 +1436,22 @@ def _hybrid_search_impl(
         if explain:
             item["explain"] = breakdowns.get(m.id)
         results.append(item)
-    _attach_wanbi_facts(results, query, session=session, principal=principal, as_of=as_of)
+    _attach_wanbi_facts(
+        results,
+        query,
+        session=session,
+        principal=principal,
+        as_of=as_of,
+        memory_types=memory_types,
+        lanes=lanes,
+        domain=domain,
+        shared_scope=shared_scope,
+        namespace=namespace,
+        time_from=time_from,
+        time_to=time_to,
+        as_of_recorded=as_of_recorded,
+        params=p,
+    )
     if trace:
         t4 = time.perf_counter()
         final_scores = [s for s, _ in candidates[:top_k]]
@@ -1017,16 +1470,62 @@ def _hybrid_search_impl(
 
 
 def _attach_wanbi_facts(
-    results: list, query: str, session=None, principal=None, as_of=None
+    results: list,
+    query: str,
+    session=None,
+    principal=None,
+    as_of=None,
+    *,
+    memory_types=None,
+    lanes=None,
+    domain=None,
+    shared_scope=None,
+    namespace=None,
+    time_from=None,
+    time_to=None,
+    as_of_recorded=None,
+    params=None,
 ) -> None:
     """完璧（ADR-0057）：当检索 query 包含多实体时，将原子事实按来源记忆血统或相关度挂载。"""
-    if not results or not query:
+    if not results or not query or time_from is not None or time_to is not None:
         return
     try:
         from lantai.retrieval.wanbi_retriever import search_atomic_facts_by_query
 
         def _do_search(s):
-            return search_atomic_facts_by_query(s, query, principal=principal, limit=5, as_of=as_of)
+            source_ids = {
+                source_id
+                for item in results
+                for source_id in (
+                    item.get("memory", {}).get("id"),
+                    item.get("memory", {}).get("superseded_by"),
+                )
+                if source_id
+            }
+            sources = _load_scoped_items(
+                source_ids,
+                memory_types=memory_types,
+                lanes=lanes,
+                domain=domain,
+                shared_scope=shared_scope,
+                as_of=as_of,
+                time_from=time_from,
+                time_to=time_to,
+                as_of_recorded=as_of_recorded,
+                params=params or RetrievalParams(),
+                principal=principal,
+                session=s,
+                namespace=namespace,
+            )
+            return search_atomic_facts_by_query(
+                s,
+                query,
+                principal=principal,
+                limit=5,
+                as_of=as_of,
+                as_of_recorded=as_of_recorded,
+                source_memory_ids=[m.id for m in sources],
+            )
 
         if session is not None:
             facts = _do_search(session)
@@ -1151,6 +1650,7 @@ def _keyword_fallback(
     principal=None,
     shared_scope: str | None = None,
     enable_shiyi: bool = False,
+    namespace: str | None = None,
 ) -> list[dict] | tuple[list[dict], list[dict]]:
     """向量检索降级路径：FTS5 召回作候选集，BM25 + decay 打分（无向量分）。
 
@@ -1179,6 +1679,7 @@ def _keyword_fallback(
                 lanes=lanes,
                 domain=domain,
                 principal=principal,
+                **({"namespace": namespace} if namespace is not None else {}),
             )
 
         fts_bm25_results = _get_s(_fts_bm25_cb)
@@ -1191,6 +1692,7 @@ def _keyword_fallback(
                 lanes=lanes,
                 domain=domain,
                 principal=principal,
+                **({"namespace": namespace} if namespace is not None else {}),
             )
 
         fts_hits = set(_get_s(_fts_hit_cb))
@@ -1234,6 +1736,8 @@ def _keyword_fallback(
                     .where(MemoryItem.status == "active")
                     .where(or_(*conditions))
                 )
+                if namespace is not None:
+                    stmt = stmt.where(MemoryItem.namespace == namespace)
                 if principal:
                     if not bool(getattr(principal, "is_admin", False)) and not _is_system_viewer(
                         principal
@@ -1296,17 +1800,18 @@ def _keyword_fallback(
                 as_of_recorded=as_of_recorded,
                 shared_scope=shared_scope,
                 principal=principal,
+                namespace=namespace,
             )
         ):
             try:
-                from lantai.cognition.shiyi import ShiyiEngine
-
-                shiyi_eng = ShiyiEngine(session=session, principal=principal)
-                remedy_results = shiyi_eng.remedy_search_pipeline(
-                    query=query,
-                    domain=domain or "all",
-                    allow_domain_relax=True,
-                    limit=top_k,
+                remedy_results = _scoped_remedy_search(
+                    query,
+                    top_k,
+                    domain=domain,
+                    lanes=lanes,
+                    principal=principal,
+                    session=session,
+                    params=p,
                 )
                 if remedy_results:
                     if trace:
@@ -1331,52 +1836,20 @@ def _keyword_fallback(
             return [], trace_steps
         return []
 
-    def _items_cb(s):
-        stmt = select(MemoryItem).where(
-            MemoryItem.id.in_(list(candidate_ids)), MemoryItem.status == "active"
-        )
-        if not bool(getattr(principal, "is_admin", False)) and not _is_system_viewer(principal):
-            viewer = getattr(principal, "user_id", None) or "default"
-            stmt = stmt.where(or_(MemoryItem.user_id == viewer, MemoryItem.user_id.is_(None)))
-            if getattr(principal, "tenant_id", None):
-                stmt = stmt.where(
-                    or_(MemoryItem.tenant_id == principal.tenant_id, MemoryItem.tenant_id.is_(None))
-                )
-            # 同袍（ADR-0058）：Agent 私有隔离与公共知识殿堂放行
-            if getattr(principal, "agent_id", None):
-                stmt = stmt.where(
-                    or_(
-                        MemoryItem.agent_id == principal.agent_id,
-                        MemoryItem.agent_id.is_(None),
-                        MemoryItem.shared_scope == "swarm_shared",
-                    )
-                )
-        return s.exec(stmt).all()
-
-    items = _get_s(_items_cb)
-
-    if memory_types:
-        items = [m for m in items if m.memory_type in memory_types]
-    elif not p.verbatim_in_recall:
-        items = [m for m in items if m.memory_type != "verbatim"]
-    if lanes:
-        items = [m for m in items if m.lane in lanes]
-    if domain and domain != "all":
-        items = [m for m in items if getattr(m, "domain", "user") == domain]
-    # 同袍（ADR-0058）：显式过滤 shared_scope
-    if shared_scope and shared_scope != "all":
-        items = [m for m in items if getattr(m, "shared_scope", "private") == shared_scope]
-    items = _chronos_filter(items, as_of=as_of)
-    from lantai.retrieval.temporal import temporal_view_filter
-
-    items, _temporal_explain = temporal_view_filter(
-        items,
+    items = _load_scoped_items(
+        candidate_ids,
+        memory_types=memory_types,
+        lanes=lanes,
+        domain=domain,
+        shared_scope=shared_scope,
         as_of=as_of,
         time_from=time_from,
         time_to=time_to,
         as_of_recorded=as_of_recorded,
-        strict=p.temporal_asof_strict,
-        fuzzy_penalty=p.temporal_fuzzy_penalty,
+        params=p,
+        principal=principal,
+        session=session,
+        namespace=namespace,
     )
 
     # 磨勘（v0.29 · MCMA 建议项 4）：关键词降级分支抽象层级与意图选层
@@ -1401,17 +1874,18 @@ def _keyword_fallback(
                 as_of_recorded=as_of_recorded,
                 shared_scope=shared_scope,
                 principal=principal,
+                namespace=namespace,
             )
         ):
             try:
-                from lantai.cognition.shiyi import ShiyiEngine
-
-                shiyi_eng = ShiyiEngine(session=session, principal=principal)
-                remedy_results = shiyi_eng.remedy_search_pipeline(
-                    query=query,
-                    domain=domain or "all",
-                    allow_domain_relax=True,
-                    limit=top_k,
+                remedy_results = _scoped_remedy_search(
+                    query,
+                    top_k,
+                    domain=domain,
+                    lanes=lanes,
+                    principal=principal,
+                    session=session,
+                    params=p,
                 )
                 if remedy_results:
                     if trace:
@@ -1494,7 +1968,22 @@ def _keyword_fallback(
         if explain:
             item["explain"] = breakdowns.get(m.id)
         results.append(item)
-    _attach_wanbi_facts(results, query, session=session, principal=principal, as_of=as_of)
+    _attach_wanbi_facts(
+        results,
+        query,
+        session=session,
+        principal=principal,
+        as_of=as_of,
+        memory_types=memory_types,
+        lanes=lanes,
+        domain=domain,
+        shared_scope=shared_scope,
+        namespace=namespace,
+        time_from=time_from,
+        time_to=time_to,
+        as_of_recorded=as_of_recorded,
+        params=p,
+    )
 
     if trace:
         t4 = time.perf_counter()

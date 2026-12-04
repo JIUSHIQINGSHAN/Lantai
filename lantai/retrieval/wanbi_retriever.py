@@ -7,9 +7,11 @@
 import re
 from typing import Any
 
+from sqlalchemy import and_, func, true
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, select
 
-from lantai.core.acl import viewer_of
+from lantai.core.acl import is_system_viewer, viewer_of
 from lantai.core.time import iso_utc, utcnow
 from lantai.models.tables import FactAtomic, FactEntity, MemoryItem
 
@@ -36,6 +38,64 @@ def _fact_scope(principal: Any = None):
         return None
     viewer = viewer_of(principal)
     return (FactAtomic.user_id == viewer) | (FactAtomic.user_id.is_(None))
+
+
+def fact_visibility_clause(
+    principal: Any = None, *, as_of: Any = None, as_of_recorded: Any = None
+) -> ColumnElement[bool]:
+    """SQL 候选预筛；半开有效期还须经 fact_matches_temporal_view 精确校验。"""
+    from lantai.retrieval.temporal import _ensure_utc
+
+    conditions = [true()]
+    if (
+        principal is not None
+        and not bool(getattr(principal, "is_admin", False))
+        and not is_system_viewer(principal)
+    ):
+        conditions.append(
+            (FactAtomic.user_id == viewer_of(principal)) | (FactAtomic.user_id.is_(None))
+        )
+        tenant_id = getattr(principal, "tenant_id", None)
+        if tenant_id:
+            conditions.append(
+                (FactAtomic.tenant_id == tenant_id) | (FactAtomic.tenant_id.is_(None))
+            )
+        agent_id = getattr(principal, "agent_id", None)
+        if agent_id:
+            conditions.append((FactAtomic.agent_id == agent_id) | (FactAtomic.agent_id.is_(None)))
+    view_time = iso_utc(_ensure_utc(as_of) if as_of is not None else utcnow())
+    conditions.extend(
+        [
+            (FactAtomic.valid_from.is_(None))
+            | (func.datetime(FactAtomic.valid_from) <= func.datetime(view_time)),
+            (FactAtomic.valid_to.is_(None))
+            | (func.datetime(FactAtomic.valid_to) >= func.datetime(view_time)),
+        ]
+    )
+    if as_of_recorded is not None:
+        conditions.append(FactAtomic.created_at <= _ensure_utc(as_of_recorded))
+    return and_(*conditions)
+
+
+def fact_matches_temporal_view(
+    fact: FactAtomic, *, as_of: Any = None, as_of_recorded: Any = None
+) -> bool:
+    """按 UTC 微秒精度校验事实半开有效期及记录时点，不改写原始字段。"""
+    from lantai.retrieval.temporal import _ensure_utc
+
+    view_time = _ensure_utc(as_of) if as_of is not None else utcnow()
+    recorded_cutoff = _ensure_utc(as_of_recorded) if as_of_recorded is not None else None
+    try:
+        if fact.valid_from is not None and _ensure_utc(fact.valid_from) > view_time:
+            return False
+        if fact.valid_to is not None and _ensure_utc(fact.valid_to) <= view_time:
+            return False
+        if recorded_cutoff is not None:
+            if fact.created_at is None or _ensure_utc(fact.created_at) > recorded_cutoff:
+                return False
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 def _hydrate_facts_with_projections(session: Session, facts: list[FactAtomic]) -> list[dict]:
@@ -120,6 +180,8 @@ def search_atomic_facts_by_query(
     principal: Any = None,
     limit: int = 5,
     as_of: Any = None,
+    as_of_recorded: Any = None,
+    source_memory_ids: list[str] | None = None,
 ) -> list[dict]:
     """通过 query 中的实体名或子串反查原子事实。
 
@@ -127,7 +189,9 @@ def search_atomic_facts_by_query(
     2. 或通过 query 匹配 statement（必须同时满足 confidence > 0 且在指定时态时点有效）；
     3. 返回聚合了全部关联实体的原子事实列表。
     """
-    if not query or not query.strip():
+    if not query or not query.strip() or limit == 0:
+        return []
+    if source_memory_ids is not None and not source_memory_ids:
         return []
 
     # 从 query 中切取潜在实体词候选（jieba 分词 + 英文/中文词提取）
@@ -161,9 +225,12 @@ def search_atomic_facts_by_query(
         .where(_source_alive_clause())
     )
 
-    scope = _fact_scope(principal)
-    if scope is not None:
-        stmt_fact = stmt_fact.where(scope)
+    view_time = as_of if as_of is not None else utcnow()
+    stmt_fact = stmt_fact.where(
+        fact_visibility_clause(principal, as_of=view_time, as_of_recorded=as_of_recorded)
+    )
+    if source_memory_ids is not None:
+        stmt_fact = stmt_fact.where(col(FactAtomic.source_memory_id).in_(source_memory_ids))
 
     # 统一过滤条件：实体反查命中的 fact_ids 或 statement 包含检索词
     from sqlmodel import or_
@@ -181,34 +248,12 @@ def search_atomic_facts_by_query(
     if conditions:
         stmt_fact = stmt_fact.where(or_(*conditions))
 
-    # 时态有效切片（ADR-0048 更漏 / v0.28 稽古）
-    # 当指定 as_of 时，按历史时点截断（防未来事实污染历史）：
-    # (valid_from IS NULL OR valid_from <= as_of) 且 (valid_to IS NULL OR valid_to > as_of)
-    # 使用 func.datetime 抹平 SQLite 中 +00:00 与 Z 的词法 ASCII 偏差
-    from sqlalchemy import func
-
-    if as_of is not None:
-        from lantai.retrieval.temporal import _ensure_utc
-
-        # as_of 形参 Any：datetime 与 ISO 字符串双收（调用面有传 str，如 jigu
-        # 冒烟与 MCP 面）——先 _ensure_utc 归一 datetime 再 iso_utc（票 53：
-        # iso_utc 只收 datetime，str 直传会炸；挂载链零阻断会吞成空事实）
-        as_of_iso = iso_utc(_ensure_utc(as_of))
-        stmt_fact = stmt_fact.where(
-            (FactAtomic.valid_from.is_(None))
-            | (func.datetime(FactAtomic.valid_from) <= func.datetime(as_of_iso))
-        )
-        stmt_fact = stmt_fact.where(
-            (FactAtomic.valid_to.is_(None))
-            | (func.datetime(FactAtomic.valid_to) > func.datetime(as_of_iso))
-        )
-    else:
-        # 默认当前态：valid_to IS NULL 或 valid_to > now
-        now_iso = iso_utc(utcnow())
-        stmt_fact = stmt_fact.where(
-            (FactAtomic.valid_to.is_(None))
-            | (func.datetime(FactAtomic.valid_to) > func.datetime(now_iso))
-        )
-
-    facts = session.exec(stmt_fact.limit(limit)).all()
-    return _hydrate_facts_with_projections(session, list(facts))
+    # SQLite datetime() 截至秒；精确过滤必须先于截断，避免未来事实占满名额。
+    facts = []
+    for fact in session.exec(stmt_fact):
+        if not fact_matches_temporal_view(fact, as_of=view_time, as_of_recorded=as_of_recorded):
+            continue
+        facts.append(fact)
+        if limit > 0 and len(facts) >= limit:
+            break
+    return _hydrate_facts_with_projections(session, facts)

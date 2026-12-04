@@ -79,6 +79,14 @@ class SearchReq(BaseModel):
     time_from: str | None = None  # 事件轴窗口 [from, to)
     time_to: str | None = None
     attribution: Attribution | None = None  # Retrieval-event attribution only, not scope.
+    namespace: str | None = None
+
+    @field_validator("namespace", mode="before")
+    @classmethod
+    def _check_namespace(cls, value):
+        from lantai.core.acl import validate_optional_namespace
+
+        return validate_optional_namespace(value)
 
 
 class GateReq(BaseModel):
