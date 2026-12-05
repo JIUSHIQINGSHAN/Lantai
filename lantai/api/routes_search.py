@@ -1,5 +1,5 @@
-from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, Request
+from pydantic import BaseModel, Field, field_validator
 
 from lantai.core.acl import filter_results_by_lanes
 from lantai.core.attribution import attribution_dict
@@ -17,7 +17,18 @@ def search(
     trace: bool = False,
     explain: bool = False,
     ctx: Principal = Depends(get_current_user),
+    request: Request = None,
 ):
+    if request is not None:
+        request.state.cognitive_summary_principal = ctx
+        request.state.suppress_cognitive_summary = (
+            req.namespace is not None
+            or any((req.lanes, req.memory_types, req.domain, req.shared_scope))
+            or any(
+                value is not None
+                for value in (req.as_of, req.as_of_recorded, req.time_from, req.time_to)
+            )
+        )
     # Dedicated body attribution labels only this retrieval event. Never mutate
     # Principal/session scope or change cross-session recall through this field.
     request_context = attribution_dict(req.attribution) or {}
@@ -64,6 +75,7 @@ def search(
         time_from=_parse_dt(req.time_from),
         time_to=_parse_dt(req.time_to),
         shared_scope=req.shared_scope,
+        **({"namespace": req.namespace} if req.namespace is not None else {}),
     )
     latency_ms = int((time.perf_counter() - t0) * 1000)
     if trace and isinstance(result, tuple):
@@ -117,16 +129,52 @@ class GraphExpandReq(BaseModel):
     # 结构性帽 max_expanded=10 兜底,残余登记见 tests/test_rest_param_bounds.py
     min_edge_conf: float = Field(default=0.5, ge=0.0, le=1.0)
     domain: str | None = None
+    namespace: str | None = None
+    as_of: str | None = None
+    as_of_recorded: str | None = None
+    time_from: str | None = None
+    time_to: str | None = None
+
+    @field_validator("namespace", mode="before")
+    @classmethod
+    def _check_namespace(cls, value):
+        from lantai.core.acl import validate_optional_namespace
+
+        return validate_optional_namespace(value)
+
+    @field_validator("as_of", "as_of_recorded", "time_from", "time_to")
+    @classmethod
+    def _check_temporal_datetime(cls, value: str | None) -> str | None:
+        from datetime import datetime
+
+        if value is not None:
+            datetime.fromisoformat(value)
+        return value
 
 
 @router.post("/search/graph_expand")
-def search_graph_expand(req: GraphExpandReq, ctx: Principal = Depends(get_current_user)):
+def search_graph_expand(
+    req: GraphExpandReq, ctx: Principal = Depends(get_current_user), request: Request = None
+):
     """贯珠（ADR-0035）：图增强混合检索。
 
     归属（票 `.scratch/readside-gaps/17`）：`ctx` 此前只取了
     `allowed_lanes`（泳道检查，不是归属检查），人本身没往下传。
     """
+    from datetime import datetime
+
     from lantai.retrieval.graph_retriever import graph_augmented_search
+
+    view_kwargs = {
+        key: datetime.fromisoformat(value)
+        for key in ("as_of", "as_of_recorded", "time_from", "time_to")
+        if (value := getattr(req, key, None)) is not None
+    }
+    if (namespace := getattr(req, "namespace", None)) is not None:
+        view_kwargs["namespace"] = namespace
+    if request is not None:
+        request.state.cognitive_summary_principal = ctx
+        request.state.suppress_cognitive_summary = bool(view_kwargs or req.domain)
 
     result = graph_augmented_search(
         query=req.query,
@@ -136,6 +184,7 @@ def search_graph_expand(req: GraphExpandReq, ctx: Principal = Depends(get_curren
         domain=req.domain,
         allowed_lanes=ctx.allowed_lanes,
         principal=ctx,
+        **view_kwargs,
     )
     result["primary_results"] = filter_results_by_lanes(
         result["primary_results"], ctx.allowed_lanes

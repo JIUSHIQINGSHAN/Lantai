@@ -160,17 +160,22 @@ def test_correction_late_journal_and_withdrawal_through_public_entries(entry_env
     assert historical["preference-old"]["memory"]["content"] == OLD_TEXT
     assert historical["preference-old"]["visibility"]["version"] == 1
     assert historical["preference-old"]["visibility"]["matched_by"] == "validity"
-    assert historical["preference-old"]["memory"]["superseded_by"] == "preference-new"
+    assert historical["preference-old"]["memory"]["superseded_by"] is None
     assert historical["late-journal"]["document"] == LATE_TEXT
     recorded = _results_by_id(
         _rest(as_of=MARCH.isoformat(), as_of_recorded=RECORDED_CUTOFF.isoformat())
     )
     assert set(recorded) == {"preference-old"}
-    # created_at only limits which rows were known; it does not replay a prior
-    # version of the correction metadata or reconstruct full system time.
-    assert recorded["preference-old"]["memory"]["superseded_by"] == "preference-new"
+    assert recorded["preference-old"]["document"] == OLD_TEXT
+    # The recording cutoff does not replay correction metadata. The response
+    # still hides the successor whose validity starts after this historical view.
+    assert recorded["preference-old"]["memory"]["superseded_by"] is None
 
     with session_factory() as session:
+        old = session.get(MemoryItem, "preference-old")
+        assert old.superseded_by == "preference-new"
+        assert old.lifecycle_status == "superseded"
+        assert old.valid_to.replace(tzinfo=UTC) == JUNE
         assert retract_memory("preference-new", reason="withdraw preference", session=session)["ok"]
         assert archive_memory("preference-old", reason="archive history", session=session)["ok"]
         assert archive_memory("late-journal", reason="archive journal", session=session)["ok"]

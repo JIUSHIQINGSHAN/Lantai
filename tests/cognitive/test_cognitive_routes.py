@@ -96,9 +96,25 @@ def test_cognitive_context_endpoint(client):
     # 预置的 rule 应出现在 rules 切面
     rule_ids = [m["id"] for m in data["rules"]]
     assert "rule_t1" in rule_ids
-    # 预置的 failure 应出现在 failures 切面
-    failure_tasks = [f["task"] for f in data["failures"]]
-    assert "deploy" in failure_tasks
+    # DEV 身份仍携带默认泳道列表；FailureRecord 没有 lane，不能证明其授权。
+    assert data["failures"] == []
+
+
+def test_context_unrestricted_principal_keeps_failures(client, monkeypatch):
+    """无细分泳道约束仍保留原有失败切面，不能一律清空掩盖过滤问题。"""
+    from lantai.core.acl import Principal
+    from lantai.core.auth import get_current_user
+
+    monkeypatch.setitem(
+        client.app.dependency_overrides,
+        get_current_user,
+        lambda: Principal(user_id="default", allowed_lanes=None),
+    )
+    resp = client.get("/cognitive/context", params={"task": "deploy lantai", "top_k": 10})
+
+    assert resp.status_code == 200, resp.text
+    assert "rule_t1" in [item["id"] for item in resp.json()["rules"]]
+    assert "deploy" in [failure["task"] for failure in resp.json()["failures"]]
 
 
 def test_cognitive_context_prompt_endpoint(client):

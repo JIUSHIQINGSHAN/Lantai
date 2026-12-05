@@ -308,17 +308,27 @@ class TestGraphOwnerBoundary:
             f"边无归属时行层没挡住 B 的正文：{_contents(out)}"
         )
 
-    def test_admin_and_none_see_whole_graph(self, g_env):
-        """admin / principal=None 全图（worker 不能空转）。"""
+    def test_admin_sees_whole_graph(self, g_env):
+        """显式管理员保留全图权限。"""
         _mem(g_env, "m-A", "user-A", SECRET_A)
         _mem(g_env, "m-B", "user-B", SECRET_B)
         _edge(g_env, "e1", "m-A", "m-B", "user-A")
 
-        for p in (_principal("user-A", role="admin"), None):
-            out = _expand(g_env, ["m-A"], principal=p)
-            assert len(out) == 1 and SECRET_B in out[0].get("content", ""), (
-                f"principal={p!r} 下别人的记忆不可见（worker 会空转）：{_contents(out)}"
-            )
+        out = _expand(g_env, ["m-A"], principal=_principal("user-A", role="admin"))
+        assert len(out) == 1 and SECRET_B in out[0].get("content", ""), _contents(out)
+
+    def test_none_uses_default_identity_and_keeps_legacy_neighbors(self, g_env):
+        """无身份图出口与主搜索一致，仅见 default 与 NULL 老行。"""
+        _mem(g_env, "m-default", "default", "默认主体的种子")
+        _mem(g_env, "m-legacy", None, "无归属老邻居")
+        _mem(g_env, "m-B", "user-B", SECRET_B)
+        _edge(g_env, "e-legacy", "m-default", "m-legacy", None)
+        _edge(g_env, "e-other", "m-default", "m-B", None)
+
+        out = _expand(g_env, ["m-default"], principal=None)
+
+        assert [item["memory_id"] for item in out] == ["m-legacy"]
+        assert SECRET_B not in str(out)
 
     def test_lane_filter_still_applies(self, g_env):
         """泳道过滤没被归属判定挤掉（两个维度都要在）。"""

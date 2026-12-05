@@ -6,8 +6,10 @@ import pytest
 
 from lantai.cli.mcp import handle_search
 from lantai.cognition.late_correction import apply_supersede_correction
+from lantai.core.acl import Principal
 from lantai.core.time import utcnow
 from lantai.models.tables import CognitiveRole, ConflictEvent, MemoryItem
+from lantai.runtime.middleware import build_cognitive_summary
 from lantai.services.record_ops_service import archive_memory
 from lantai.storage.fts import sync_fts
 
@@ -95,7 +97,10 @@ def test_mcp_summary_uses_the_same_full_identity_as_search(param_env, monkeypatc
     result_ids = {row["memory"]["id"] for row in result["results"]}
     assert "rule-visible" in result_ids
     assert "rule-hidden" not in result_ids
-    summary = result["cognitive_summary"]
+    assert "cognitive_summary" not in result
+    summary = build_cognitive_summary(
+        "deployment policy", principal=Principal(user_id="default", **visible_scope)
+    )
     assert visible_text in summary
     assert hidden_text not in summary
 
@@ -155,8 +160,13 @@ def test_mcp_summary_probe_does_not_reintroduce_hidden_memory(
 
     result = handle_search({"query": "deployment policy", "force": True, **request_scope})
 
-    assert "visible rule" in result["cognitive_summary"]
-    assert "hidden_probe" not in result["cognitive_summary"]
+    if request_scope:
+        assert "cognitive_summary" not in result
+        summary = build_cognitive_summary("deployment policy", principal=Principal(**request_scope))
+    else:
+        summary = result["cognitive_summary"]
+    assert "visible rule" in summary
+    assert "hidden_probe" not in summary
 
 
 @pytest.mark.parametrize("temporal_param", ["as_of", "as_of_recorded", "time_from", "time_to"])
@@ -260,7 +270,9 @@ def test_mcp_summary_preserves_visible_current_rules(param_env, monkeypatch, rul
     result = handle_search({"query": "deployment policy", "force": True, **caller_scope})
 
     assert "rule-visible" in {row["memory"]["id"] for row in result["results"]}
-    assert "deployment policy visible rule" in result["cognitive_summary"]
+    assert "cognitive_summary" not in result
+    summary = build_cognitive_summary("deployment policy", principal=Principal(**caller_scope))
+    assert "deployment policy visible rule" in summary
 
 
 @pytest.mark.parametrize("status", ["archived", "retracted"])
@@ -319,6 +331,10 @@ def test_hidden_probe_does_not_consume_visible_probe_limit(param_env, probe_sour
         }
     )
 
-    assert "visible rule" in result["cognitive_summary"]
-    assert "hidden_probe" not in result["cognitive_summary"]
-    assert "visible_probe" in result["cognitive_summary"]
+    assert "cognitive_summary" not in result
+    summary = build_cognitive_summary(
+        "deployment policy", principal=Principal(user_id="default", agent_id="agent-a")
+    )
+    assert "visible rule" in summary
+    assert "hidden_probe" not in summary
+    assert "visible_probe" in summary

@@ -39,6 +39,15 @@ SYSTEM_PRINCIPAL = Principal(role="system")
 SESSION_ID_PATTERN = r"^[A-Za-z0-9_\-.]{3,128}$"
 
 
+def validate_optional_namespace(value: object) -> str | None:
+    """Validate an optional exact namespace without normalizing its value."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("namespace must be a non-empty string or None")
+    return value
+
+
 def active_bindings() -> dict:
     return dict(settings.AGENT_LANE_BINDINGS or {})
 

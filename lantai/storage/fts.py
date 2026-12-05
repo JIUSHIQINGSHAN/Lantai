@@ -329,8 +329,17 @@ def bm25_terms_truncated(query: str) -> bool:
 
 
 def search_fts(
-    conn, query: str, top_k: int = 5, lanes: list = None, domain: str = None, principal=None
+    conn,
+    query: str,
+    top_k: int = 5,
+    lanes: list = None,
+    domain: str = None,
+    principal=None,
+    namespace: str | None = None,
 ) -> list:
+    from lantai.core.acl import validate_optional_namespace
+
+    namespace = validate_optional_namespace(namespace)
     try:
         # 票06 + 现状整改票04：本路径（AND 确定性面）与 OR 召回面共用 _bm25_keywords。
         # 默认开档下关键词同为 CJK 3-gram：AND 语义是「各 gram 任意位置全命中」，
@@ -349,6 +358,9 @@ def search_fts(
         """
         params = [match_query]
 
+        if namespace is not None:
+            sql += " AND m.namespace = ?"
+            params.append(namespace)
         if lanes:
             sql += f" AND m.lane IN ({','.join(['?'] * len(lanes))})"
             params.extend(lanes)
@@ -399,8 +411,17 @@ def search_fts(
 
 
 def search_fts_bm25(
-    conn, query: str, top_k: int = 50, lanes: list = None, domain: str = None, principal=None
+    conn,
+    query: str,
+    top_k: int = 50,
+    lanes: list = None,
+    domain: str = None,
+    principal=None,
+    namespace: str | None = None,
 ) -> list:
+    from lantai.core.acl import validate_optional_namespace
+
+    namespace = validate_optional_namespace(namespace)
     try:
         keywords = _bm25_keywords(query)
         if not keywords:
@@ -416,6 +437,9 @@ def search_fts_bm25(
         """
         params = [match_query]
 
+        if namespace is not None:
+            sql += " AND m.namespace = ?"
+            params.append(namespace)
         if lanes:
             sql += f" AND m.lane IN ({','.join(['?'] * len(lanes))})"
             params.extend(lanes)

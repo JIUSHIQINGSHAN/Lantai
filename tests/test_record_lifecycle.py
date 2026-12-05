@@ -109,7 +109,12 @@ def _add(engine, content: str, **kw) -> str:
     return mid
 
 
-def _hybrid_ids(query: str, *, lanes=("general",)) -> set[str]:
+def _hybrid_ids(
+    query: str,
+    *,
+    authorized_lanes: tuple[str, ...] = ("general",),
+    lanes: tuple[str, ...] | None = None,
+) -> set[str]:
     # 归属（票 `.scratch/mcp-identity-gaps/11`）：`_add` 默认
     # `user_id="u1"`，而 `hybrid_search` 入口现在把 `principal=None`
     # 收敛成 `"default"`——不显式传身份的话本文件的"可召回"断言
@@ -117,7 +122,11 @@ def _hybrid_ids(query: str, *, lanes=("general",)) -> set[str]:
     return {
         r["memory"]["id"]
         for r in hybrid.hybrid_search(
-            query, top_k=5, use_rerank=False, principal=_principal("u1", lanes=lanes)
+            query,
+            top_k=5,
+            use_rerank=False,
+            principal=_principal("u1", lanes=authorized_lanes),
+            lanes=list(lanes) if lanes is not None else None,
         )
     }
 
@@ -597,6 +606,15 @@ class TestReviveConsolidated:
     真 DB + 真 FTS + 真实服务函数，不 mock 内部逻辑（替身边界仅 embed 与向量库）。
     """
 
+    def test_cluster_search_requires_preference_authorization(self, engine, fake_vs, fake_embed):
+        master_id, _ = _seed_consolidated_cluster(engine)
+        fake_vs.ids.add(master_id)
+
+        assert _hybrid_ids("大佛龙井茶", lanes=("preference",)) == set()
+        assert _hybrid_ids(
+            "大佛龙井茶", authorized_lanes=("preference",), lanes=("preference",)
+        ) == {master_id}
+
     def test_fragment_revive_restores_active_and_searchable(self, engine, fake_vs, fake_embed):
         """碎片起复：consolidated→active + FTS/向量重同步后可召回（验收口径 ②）。"""
         master_id, frag_ids = _seed_consolidated_cluster(engine)
@@ -618,7 +636,7 @@ class TestReviveConsolidated:
         with engine.connect() as conn:
             assert set(_fts_hits(conn, "明前大佛龙井茶")) == {frag, master_id}
         assert frag in _hybrid_ids(
-            "明前大佛龙井茶", lanes=("preference",)
+            "明前大佛龙井茶", authorized_lanes=("preference",)
         )  # SQL active 谓词 + 索引双通
         assert frag in fake_vs.ids  # 向量重同步
 
@@ -654,7 +672,9 @@ class TestReviveConsolidated:
         """撤销全簇（验收口径 ①②③）：主记忆三面 0 命中 + 碎片全 active + 边清零。"""
         master_id, frag_ids = _seed_consolidated_cluster(engine)
         fake_vs.ids.add(master_id)
-        assert master_id in _hybrid_ids("大佛龙井茶", lanes=("preference",))  # 前置：主记忆可召回
+        assert master_id in _hybrid_ids(
+            "大佛龙井茶", authorized_lanes=("preference",)
+        )  # 前置：主记忆可召回
 
         res = ops.revive_consolidated(master_id, reason="提纯丢失关键细节，整簇撤销")
         assert res["ok"] and res["scope"] == "cluster"
@@ -676,10 +696,12 @@ class TestReviveConsolidated:
             assert master_id not in _fts_hits(conn, "大佛龙井茶")  # 主记忆 FTS 0 命中
             assert set(_fts_hits(conn, "大佛龙井茶")) == set(frag_ids)  # 碎片索引全补回
         assert master_id not in _hybrid_ids(
-            "大佛龙井茶", lanes=("preference",)
+            "大佛龙井茶", authorized_lanes=("preference",)
         )  # SQL/FTS/向量三面一致
         for fid in frag_ids:
-            assert fid in _hybrid_ids("大佛龙井茶", lanes=("preference",))  # 碎片三面可召回
+            assert fid in _hybrid_ids(
+                "大佛龙井茶", authorized_lanes=("preference",)
+            )  # 碎片三面可召回
         assert master_id not in fake_vs.ids
 
     def test_master_unconsolidate_audits_both_sides(self, engine, fake_vs, fake_embed):
@@ -795,7 +817,7 @@ class TestReviveConsolidated:
             res = ops.revive_consolidated(master_id, reason="整簇撤")
         assert res["ok"] and res["fts_removed"] is False and res["warnings"]
         assert master_id not in _hybrid_ids(
-            "大佛龙井茶", lanes=("preference",)
+            "大佛龙井茶", authorized_lanes=("preference",)
         )  # SQL 谓词兜底，仍 0 命中
         with Session(engine) as s:
             assert s.get(MemoryItem, master_id).status == "retracted"
@@ -810,7 +832,7 @@ class TestReviveConsolidated:
             res = ops.revive_consolidated(frag, reason="r")
         assert res["ok"] and res["warnings"]
         assert frag in _hybrid_ids(
-            "大佛龙井茶", lanes=("preference",)
+            "大佛龙井茶", authorized_lanes=("preference",)
         )  # FTS 命中 + SQL active 兜底
 
     def test_fragment_revive_fts_failure_reported(self, engine, fake_vs, fake_embed):

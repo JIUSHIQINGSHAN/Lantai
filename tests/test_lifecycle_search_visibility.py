@@ -114,8 +114,12 @@ def test_rest_default_lane_list_does_not_become_an_empty_authorization(search_en
 
 
 @pytest.mark.parametrize("trace", [False, True])
-def test_history_preserves_versions_and_explains_soft_matches(search_env, trace):
+@pytest.mark.parametrize("lightmem", [False, True])
+def test_history_preserves_versions_and_explains_soft_matches(
+    search_env, monkeypatch, trace, lightmem
+):
     session_factory, params, seed = search_env
+    monkeypatch.setattr(settings, "LIGHTMEM_SEARCH_ENABLED", lightmem)
     old_text = "AI lifecycle baseline: old preference"
     with session_factory() as session:
         seed(
@@ -298,8 +302,10 @@ def test_retired_like_candidate_does_not_consume_the_only_visible_slot(param_env
             assert _ids(_search(session, params)) == {"z-current"}
 
 
-def test_explicit_window_does_not_apply_the_current_time_gate(search_env):
+@pytest.mark.parametrize("lightmem", [False, True])
+def test_explicit_window_does_not_apply_the_current_time_gate(search_env, monkeypatch, lightmem):
     session_factory, params, seed = search_env
+    monkeypatch.setattr(settings, "LIGHTMEM_SEARCH_ENABLED", lightmem)
     with session_factory() as session:
         seed(session, _row("future", valid_from=datetime(2098, 1, 1, tzinfo=UTC)))
         results = _search(
@@ -371,8 +377,12 @@ def test_real_remedy_keeps_authoritative_version_and_state(param_env, monkeypatc
         assert results[0]["visibility"]["matched_by"] == "validity"
 
 
-def test_historical_valid_version_is_not_demoted_by_a_later_correction(search_env):
+@pytest.mark.parametrize("lightmem", [False, True])
+def test_historical_valid_version_is_not_demoted_by_a_later_correction(
+    search_env, monkeypatch, lightmem
+):
     session_factory, params, seed = search_env
+    monkeypatch.setattr(settings, "LIGHTMEM_SEARCH_ENABLED", lightmem)
     params = replace(params, supersedes_enabled=True)
     with session_factory() as session:
         seed(
@@ -397,5 +407,18 @@ def test_historical_valid_version_is_not_demoted_by_a_later_correction(search_en
         session.commit()
         current = _search(session, params)
         assert current[0]["memory"]["id"] == "z-new"
-        historical = _search(session, params, as_of=datetime(2024, 6, 1, tzinfo=UTC))
+        historical = _search(session, params, as_of=datetime(2024, 6, 1, tzinfo=UTC), explain=True)
         assert historical[0]["memory"]["id"] == "a-old"
+        assert historical[0]["visibility"]["matched_by"] == "validity"
+        assert historical[0]["explain"]["temporal"]["matched_by"] == "validity"
+        window = _search(
+            session,
+            params,
+            time_from=datetime(2024, 6, 1, tzinfo=UTC),
+            time_to=datetime(2025, 6, 1, tzinfo=UTC),
+            explain=True,
+        )
+        assert {row["memory"]["id"] for row in window} == {"a-old", "z-new"}
+        assert window[0]["memory"]["id"] == "a-old"
+        assert window[0]["visibility"]["view"] == "window"
+        assert window[0]["explain"]["temporal"]["matched_by"] == "validity"

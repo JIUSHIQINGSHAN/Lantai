@@ -7,11 +7,11 @@
 import re
 from typing import Any
 
-from sqlalchemy import BigInteger, Integer, String, and_, case, cast, false, func, literal
+from sqlalchemy import BigInteger, Integer, String, and_, case, cast, false, func, literal, true
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, or_, select
 
-from lantai.core.acl import read_lanes, viewer_of
+from lantai.core.acl import is_system_viewer, read_lanes, viewer_of
 from lantai.core.time import iso_utc, utcnow
 from lantai.models.tables import FactAtomic, FactEntity, MemoryItem
 
@@ -36,11 +36,16 @@ def fact_read_scope(
     principal: Any = None, allowed_lanes: list[str] | None = None
 ) -> ColumnElement[bool] | None:
     """Fact and source scope, for queries with a LEFT JOIN to MemoryItem."""
-    if allowed_lanes == [] or read_lanes(principal) == []:
+    bound_lanes = getattr(principal, "allowed_lanes", None)
+    if allowed_lanes == [] or read_lanes(principal) == [] or bound_lanes == []:
         return false()
     clauses = []
     no_source = col(FactAtomic.source_memory_id).is_(None)
-    if principal is not None and not bool(getattr(principal, "is_admin", False)):
+    if (
+        principal is not None
+        and not bool(getattr(principal, "is_admin", False))
+        and not is_system_viewer(principal)
+    ):
         viewer = viewer_of(principal)
         clauses.extend(
             [
@@ -86,10 +91,10 @@ def fact_read_scope(
             )
         clauses.append(or_(no_source, source_federation))
     # FactAtomic has no lane column: "fact" on graph output is a type label.
-    # Sourced facts inherit the source lane; sourceless legacy facts keep their scope.
-    for lanes in (allowed_lanes, read_lanes(principal)):
+    # Explicit lane scopes require a matching source; a NULL join cannot prove one.
+    for lanes in (allowed_lanes, read_lanes(principal), bound_lanes):
         if lanes is not None:
-            clauses.append(or_(no_source, col(MemoryItem.lane).in_(lanes)))
+            clauses.append(col(MemoryItem.lane).in_(lanes))
     return and_(*clauses) if clauses else None
 
 
@@ -189,6 +194,87 @@ def fact_validity_clause(
     return and_(*clauses)
 
 
+def fact_visibility_clause(
+    principal: Any = None, *, as_of: Any = None, as_of_recorded: Any = None
+) -> ColumnElement[bool]:
+    """SQL 候选预筛；半开有效期还须经 fact_matches_temporal_view 精确校验。"""
+    from lantai.retrieval.temporal import _ensure_utc
+
+    conditions = [true()]
+    if (
+        principal is not None
+        and not bool(getattr(principal, "is_admin", False))
+        and not is_system_viewer(principal)
+    ):
+        conditions.append(
+            (FactAtomic.user_id == viewer_of(principal)) | (FactAtomic.user_id.is_(None))
+        )
+        tenant_id = getattr(principal, "tenant_id", None)
+        if tenant_id:
+            conditions.append(
+                (FactAtomic.tenant_id == tenant_id) | (FactAtomic.tenant_id.is_(None))
+            )
+        agent_id = getattr(principal, "agent_id", None)
+        if agent_id:
+            conditions.append((FactAtomic.agent_id == agent_id) | (FactAtomic.agent_id.is_(None)))
+    view_time = iso_utc(_ensure_utc(as_of) if as_of is not None else utcnow())
+    conditions.extend(
+        [
+            (FactAtomic.valid_from.is_(None))
+            | (func.datetime(FactAtomic.valid_from) <= func.datetime(view_time)),
+            (FactAtomic.valid_to.is_(None))
+            | (func.datetime(FactAtomic.valid_to) >= func.datetime(view_time)),
+        ]
+    )
+    if as_of_recorded is not None:
+        conditions.append(FactAtomic.created_at <= _ensure_utc(as_of_recorded))
+    return and_(*conditions)
+
+
+def fact_matches_temporal_view(
+    fact: FactAtomic,
+    *,
+    as_of: Any = None,
+    as_of_recorded: Any = None,
+    source: MemoryItem | None = None,
+    time_from: Any = None,
+    time_to: Any = None,
+) -> bool:
+    """按 UTC 微秒精度校验事实与来源的共同有效区间及记录时点。"""
+    from lantai.retrieval.temporal import _ensure_utc
+
+    try:
+        owners = (fact, source) if source is not None else (fact,)
+        recorded_cutoff = _ensure_utc(as_of_recorded) if as_of_recorded is not None else None
+        if source is not None and (
+            source.status != "active" or source.lifecycle_status == "retired"
+        ):
+            return False
+        if as_of is None and time_from is not None and time_to is not None:
+            lower, upper = _ensure_utc(time_from), _ensure_utc(time_to)
+            for owner in owners:
+                if owner.valid_from is not None:
+                    lower = max(lower, _ensure_utc(owner.valid_from))
+                if owner.valid_to is not None:
+                    upper = min(upper, _ensure_utc(owner.valid_to))
+            if lower >= upper:
+                return False
+        else:
+            view_time = _ensure_utc(as_of) if as_of is not None else utcnow()
+            for owner in owners:
+                if owner.valid_from is not None and _ensure_utc(owner.valid_from) > view_time:
+                    return False
+                if owner.valid_to is not None and _ensure_utc(owner.valid_to) <= view_time:
+                    return False
+        if recorded_cutoff is not None:
+            for owner in owners:
+                if owner.created_at is None or _ensure_utc(owner.created_at) > recorded_cutoff:
+                    return False
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def _hydrate_facts_with_projections(session: Session, facts: list[FactAtomic]) -> list[dict]:
     """批量装配 FactAtomic 实例列表与其对应的 FactEntity 实体投影。消除重复代码。"""
     if not facts:
@@ -275,6 +361,7 @@ def search_atomic_facts_by_query(
     as_of_recorded: Any = None,
     time_from: Any = None,
     time_to: Any = None,
+    source_memory_ids: list[str] | None = None,
 ) -> list[dict]:
     """通过 query 中的实体名或子串反查原子事实。
 
@@ -282,7 +369,9 @@ def search_atomic_facts_by_query(
     2. 或通过 query 匹配 statement（必须同时满足 confidence > 0 且在指定时态时点有效）；
     3. 返回聚合了全部关联实体的原子事实列表。
     """
-    if not query or not query.strip():
+    if not query or not query.strip() or limit == 0:
+        return []
+    if source_memory_ids is not None and not source_memory_ids:
         return []
 
     # 从 query 中切取潜在实体词候选（jieba 分词 + 英文/中文词提取）
@@ -319,6 +408,14 @@ def search_atomic_facts_by_query(
     scope = _fact_scope(principal, allowed_lanes)
     if scope is not None:
         stmt_fact = stmt_fact.where(scope)
+    window = as_of is None and time_from is not None and time_to is not None
+    view_time = as_of if as_of is not None else utcnow()
+    if not window:
+        stmt_fact = stmt_fact.where(
+            fact_visibility_clause(principal, as_of=view_time, as_of_recorded=as_of_recorded)
+        )
+    if source_memory_ids is not None:
+        stmt_fact = stmt_fact.where(col(FactAtomic.source_memory_id).in_(source_memory_ids))
 
     # 统一过滤条件：实体反查命中的 fact_ids 或 statement 包含检索词
     conditions = []
@@ -335,7 +432,12 @@ def search_atomic_facts_by_query(
         stmt_fact = stmt_fact.where(or_(*conditions))
 
     stmt_fact = stmt_fact.where(
-        fact_validity_clause(as_of, include_source=True, time_from=time_from, time_to=time_to),
+        fact_validity_clause(
+            as_of if window else view_time,
+            include_source=True,
+            time_from=time_from,
+            time_to=time_to,
+        ),
         or_(
             col(FactAtomic.source_memory_id).is_(None),
             MemoryItem.lifecycle_status != "retired",
@@ -354,7 +456,21 @@ def search_atomic_facts_by_query(
             ),
         )
 
-    rows = session.exec(stmt_fact.limit(limit)).all()
+    # Exact filtering precedes the result limit, including source validity and recording time.
+    rows = []
+    for fact, source in session.exec(stmt_fact):
+        if not fact_matches_temporal_view(
+            fact,
+            as_of=as_of if window else view_time,
+            as_of_recorded=as_of_recorded,
+            source=source,
+            time_from=time_from,
+            time_to=time_to,
+        ):
+            continue
+        rows.append((fact, source))
+        if limit > 0 and len(rows) >= limit:
+            break
     results = _hydrate_facts_with_projections(session, [fact for fact, _ in rows])
     current_time = utcnow()
     if as_of is not None:

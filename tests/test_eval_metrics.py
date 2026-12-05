@@ -3,10 +3,14 @@
 覆盖边界：空列表、全 zero_result、部分零结果、used_ids 命中/未命中/无数据、jaccard 空集合。
 """
 
+from lantai.eval.lightmem_search_cases import build_lightmem_search_cases
 from lantai.eval.metrics import (
     avg_result_count,
+    candidate_recall_at_k,
     compute_metrics,
     jaccard_overlap,
+    precision_at_k,
+    recall_at_k,
     weak_hit_rate,
     zero_result_rate,
 )
@@ -152,3 +156,40 @@ class TestComputeMetrics:
         qs = [{"result_ids": ["a"]}]
         m = compute_metrics(qs)
         assert m["weak_hit_rate"] is None
+
+
+class TestRelevanceMetrics:
+    def test_precision_counts_duplicate_result_slots_without_duplicate_hits(self):
+        assert precision_at_k(["a", "a", "x"], {"a", "b"}, 3) == 1 / 3
+
+    def test_recall_counts_distinct_relevant_ids_and_all_gold_items(self):
+        assert recall_at_k(["a", "a", "b", "x"], {"a", "b", "c"}, 4) == 2 / 3
+
+    def test_metrics_truncate_at_k(self):
+        results = ["x", "a", "b"]
+        gold = {"a", "b"}
+
+        assert precision_at_k(results, gold, 2) == 1 / 2
+        assert recall_at_k(results, gold, 2) == 1 / 2
+
+    def test_empty_results_or_gold_return_zero(self):
+        assert precision_at_k([], {"a"}, 3) == 0.0
+        assert recall_at_k([], {"a"}, 3) == 0.0
+        assert recall_at_k(["a"], set(), 3) == 0.0
+        assert candidate_recall_at_k([], {"a"}, 6) == 0.0
+
+    def test_candidate_recall_uses_bounded_candidate_prefix(self):
+        candidates = ["d", "a", "b", "x", "y", "z", "c"]
+        assert candidate_recall_at_k(candidates, {"a", "b", "c"}, 3) == 2 / 3
+
+    def test_fixed_gold_cases_are_stable_and_explicitly_judged(self):
+        dataset = build_lightmem_search_cases()
+        assert dataset["name"] == "lightmem-search-v1"
+        assert len(dataset["cases"]) == 5
+        corpus_ids = {memory["id"] for memory in dataset["memories"]}
+        assert all(case["gold_ids"] and case["stratum"] for case in dataset["cases"])
+        assert all(set(case["gold_ids"]) <= corpus_ids for case in dataset["cases"])
+        assert all(
+            edge["source"] in corpus_ids and edge["target"] in corpus_ids
+            for edge in dataset["edges"]
+        )

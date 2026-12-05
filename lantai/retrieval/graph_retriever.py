@@ -9,40 +9,138 @@ from collections import deque
 
 from sqlmodel import Session, or_, select
 
-from lantai.core.acl import memory_is_visible, read_lanes, viewer_of
+from lantai.core.acl import (
+    is_system_viewer,
+    memory_is_visible,
+    read_lanes,
+    validate_optional_namespace,
+    viewer_of,
+)
 from lantai.core.logger import logger
 from lantai.core.time import utcnow
 from lantai.models.tables import MemoryEdge, MemoryItem
-from lantai.retrieval.hybrid import hybrid_search
+from lantai.retrieval.hybrid import (
+    RetrievalParams,
+    _converge_principal,
+    _load_scoped_items,
+    hybrid_search,
+)
 from lantai.storage import db
 
 
-def _edge_scope(principal):
-    """边的归属 scope（票 `.scratch/readside-gaps/17`）。
+def _edge_scope(principal, as_of_recorded=None):
+    """边自身的用户、租户、代理归属与记录时点过滤。
 
-    `MemoryEdge` **有**归属四元组却从不按归属过滤——贯珠的边查询一个
-    条件都不带，种子集明明已按 principal 收窄，边这一层照样跨用户：
-    任何一条从 A 的记忆指向 B 的记忆的边（A 自己建的、B 自己建的、
-    票 16 的无归属 apply 造的 supersedes、票 18 的 obsidian 造的 links
-    都算）都让 B 的记忆成为 A 种子的「邻居」。
-
-    口径同前 14 票：admin / `principal=None` → `None`（不过滤，worker 不能
-    空转）；否则 `user_id == viewer OR IS NULL`。**NULL 属主老边必须可通行**
-    ——真实库的边绝大多数是迁移前的历史行，判不可见会让整张图断连。
+    NULL 归属老边兼容放行；显式管理员或系统身份豁免身份限制，但记录时点
+    仍生效。公开检索入口先将 None 收敛为 default，再调用本函数。
     """
-    if principal is None or bool(getattr(principal, "is_admin", False)):
-        return None
-    viewer = viewer_of(principal)
-    scope = (MemoryEdge.user_id == viewer) | (MemoryEdge.user_id.is_(None))
-    tenant = getattr(principal, "tenant_id", None)
-    if tenant:
-        scope &= (MemoryEdge.tenant_id == tenant) | (MemoryEdge.tenant_id.is_(None))
+    privileged = (
+        principal is None
+        or bool(getattr(principal, "is_admin", False))
+        or is_system_viewer(principal)
+    )
+    scope = None
+    if not privileged:
+        viewer = viewer_of(principal)
+        scope = (MemoryEdge.user_id == viewer) | (MemoryEdge.user_id.is_(None))
+        tenant_id = getattr(principal, "tenant_id", None)
+        if tenant_id:
+            scope &= (MemoryEdge.tenant_id == tenant_id) | (MemoryEdge.tenant_id.is_(None))
+        agent_id = getattr(principal, "agent_id", None)
+        if agent_id:
+            scope &= (MemoryEdge.agent_id == agent_id) | (MemoryEdge.agent_id.is_(None))
+    if as_of_recorded is not None:
+        from lantai.retrieval.temporal import _ensure_utc
+
+        recorded_scope = MemoryEdge.created_at <= _ensure_utc(as_of_recorded)
+        scope = recorded_scope if scope is None else scope & recorded_scope
     return scope
 
 
 def _owns(mem, principal) -> bool:
     """Memory ownership, tenant and lane scope before graph traversal."""
     return memory_is_visible(principal, user_id=mem.user_id, tenant_id=mem.tenant_id, lane=mem.lane)
+
+
+def _effective_lanes(principal, requested: list[str] | None) -> list[str] | None:
+    effective = requested
+    for authorized in (read_lanes(principal), getattr(principal, "allowed_lanes", None)):
+        if authorized is not None:
+            effective = (
+                list(authorized)
+                if effective is None
+                else [lane for lane in effective if lane in authorized]
+            )
+    return effective
+
+
+def one_hop_neighbor_ids(
+    seed_memory_ids: list[str],
+    *,
+    min_edge_conf: float = 0.5,
+    max_neighbors: int = 10,
+    session: Session | None = None,
+    principal=None,
+    as_of_recorded=None,
+) -> list[dict]:
+    """Return one-hop neighbor IDs without returning memory content.
+
+    This is the narrow graph channel for ordinary hybrid search. It only walks
+    edges owned by the current principal (or NULL-owned legacy edges) and never
+    reads ``MemoryItem`` rows; callers must rehydrate these IDs through the same
+    scope/temporal filters as the main search before scoring. Keeping content
+    out of this helper prevents an unrehydrated graph row from leaking into a
+    response.
+    """
+    seeds = [memory_id for memory_id in seed_memory_ids if memory_id]
+    if not seeds or max_neighbors <= 0:
+        return []
+    seed_set = set(seeds)
+    scope = _edge_scope(_converge_principal(principal), as_of_recorded=as_of_recorded)
+
+    def _traverse(s: Session) -> list[dict]:
+        statement = (
+            select(MemoryEdge)
+            .where(
+                or_(
+                    MemoryEdge.source_memory_id.in_(seeds),
+                    MemoryEdge.target_memory_id.in_(seeds),
+                )
+            )
+            .where(MemoryEdge.confidence >= min_edge_conf)
+        )
+        if scope is not None:
+            statement = statement.where(scope)
+
+        by_neighbor: dict[str, dict] = {}
+        for edge in s.exec(statement).all():
+            neighbor_id = (
+                edge.target_memory_id
+                if edge.source_memory_id in seed_set
+                else edge.source_memory_id
+            )
+            if not neighbor_id or neighbor_id in seed_set:
+                continue
+            current = by_neighbor.get(neighbor_id)
+            if current is None or edge.confidence > current["edge_confidence"]:
+                by_neighbor[neighbor_id] = {
+                    "memory_id": neighbor_id,
+                    "via_memory_id": (
+                        edge.source_memory_id
+                        if edge.target_memory_id == neighbor_id
+                        else edge.target_memory_id
+                    ),
+                    "relation": edge.relation,
+                    "edge_confidence": edge.confidence,
+                }
+        return sorted(by_neighbor.values(), key=lambda item: item["edge_confidence"], reverse=True)[
+            :max_neighbors
+        ]
+
+    if session is not None:
+        return _traverse(session)
+    with db.get_session() as s:
+        return _traverse(s)
 
 
 def expand_graph_associations(
@@ -53,48 +151,49 @@ def expand_graph_associations(
     session: Session | None = None,
     allowed_lanes: list[str] | None = None,
     principal=None,
+    *,
+    namespace: str | None = None,
+    as_of=None,
+    time_from=None,
+    time_to=None,
+    as_of_recorded=None,
+    domain: str | None = None,
+    memory_types: list[str] | None = None,
+    shared_scope: str | None = None,
 ) -> list[dict]:
     """沿实体图谱进行 1~2 步广度优先（BFS）联想遍历。
 
-    归属（票 `.scratch/readside-gaps/17`）：边查询补 `_edge_scope`，
-    `s.get(MemoryItem, neighbor_id)` 取到行后补 `_owns`。**两处都要**——
-    边决定走哪条路，行决定露出什么；`session.get` 按主键直读、绕开 SQL
-    层 scope，是票 14 踩过两次的盲区。
-
-    差分探针（`probe_edge_scope_leak.py`，729 种形状）实测的**当前分工**：
-    行层 `_owns` 一个人就挡住了全部跨用户正文——被拒的邻居在
-    `queue.append` 之前就 `continue`，所以 B 的行永远不会变成 `curr_id`
-    去带出下一跳；边层的可观测价值是**收窄遍历**（不沿别人的边走，
-    也不把边上的 `relation` / `confidence` / `via_memory_id` 交出去）。
-    **别把 `queue.append` 挪到 `_owns` 判定之前**——那一挪，行层立刻不够用，
-    `tests/test_graph_ownership.py::TestGraphRejectedNeighborNeverBecomesNextHop`
-    会红。
+    种子与邻居复用主搜索的权威行过滤；只有通过校验的节点才能成为下一跳
+    或事实来源。边与原子事实还分别检查自身身份、有效期和记录时点。
     """
+    namespace = validate_optional_namespace(namespace)
+    principal = _converge_principal(principal)
+    allowed_lanes = _effective_lanes(principal, allowed_lanes)
     seeds = [sid for sid in seed_memory_ids if sid]
-    if not seeds or max_hops < 1:
+    if not seeds or max_hops < 1 or allowed_lanes == []:
         return []
 
-    scope = _edge_scope(principal)
+    scope = _edge_scope(principal, as_of_recorded=as_of_recorded)
+    scope_kwargs = {
+        "memory_types": memory_types,
+        "lanes": allowed_lanes,
+        "domain": domain,
+        "shared_scope": shared_scope,
+        "as_of": as_of,
+        "time_from": time_from,
+        "time_to": time_to,
+        "as_of_recorded": as_of_recorded,
+        # Explicit graph IDs retain verbatim rows; memory_types still narrows them.
+        "params": RetrievalParams(verbatim_in_recall=True),
+        "principal": principal,
+        "namespace": namespace,
+    }
 
     def _traverse(s: Session) -> list[dict]:
-        authorized_seeds = []
-        for sid in seeds:
-            seed = s.get(MemoryItem, sid)
-            if (
-                seed is not None
-                and seed.status == "active"
-                and memory_is_visible(
-                    principal,
-                    user_id=seed.user_id,
-                    tenant_id=seed.tenant_id,
-                    lane=seed.lane,
-                    allowed_lanes=allowed_lanes,
-                )
-            ):
-                authorized_seeds.append(sid)
-        visited = set(authorized_seeds)
+        accepted = {m.id for m in _load_scoped_items(seeds, session=s, **scope_kwargs)}
+        visited = set(seeds)
         expanded: list[dict] = []
-        queue = deque([(sid, 0) for sid in authorized_seeds])
+        queue = deque([(sid, 0) for sid in seeds if sid in accepted])
 
         while queue and len(expanded) < max_expanded:
             curr_id, curr_hop = queue.popleft()
@@ -125,20 +224,14 @@ def expand_graph_associations(
                 if neighbor_id in visited:
                     continue
 
+                visited.add(neighbor_id)
                 next_hop = curr_hop + 1
 
-                # 读取邻居记忆项（session.get 是归属盲区，须补判定）
-                neighbor_item = s.get(MemoryItem, neighbor_id)
-                if not neighbor_item or neighbor_item.status != "active":
+                neighbors = _load_scoped_items([neighbor_id], session=s, **scope_kwargs)
+                if not neighbors:
                     continue
-                if not _owns(neighbor_item, principal):
-                    logger.info(
-                        "贯珠：邻居 %s 不归属当前主体，不展开（宁 miss 不脏写）", neighbor_id
-                    )
-                    continue
-                if allowed_lanes is not None and neighbor_item.lane not in allowed_lanes:
-                    continue
-                visited.add(neighbor_id)
+                neighbor_item = neighbors[0]
+                accepted.add(neighbor_id)
                 expanded.append(
                     {
                         "memory_id": neighbor_id,
@@ -161,28 +254,43 @@ def expand_graph_associations(
 
             from lantai.models.tables import FactAtomic, FactEntity
             from lantai.retrieval.wanbi_retriever import (
+                fact_matches_temporal_view,
                 fact_read_scope,
                 fact_source_alive_clause,
                 fact_validity_clause,
+                fact_visibility_clause,
             )
 
             # 1. 从已访问的种子与邻居关联的 source_memory_id 反查对应事实
-            source_ids = list(visited)
+            # 原子事实没有事件轴，无法证明满足显式事件窗口时不扩散。
+            source_ids = [] if time_from is not None or time_to is not None else list(accepted)
+            view_time = as_of if as_of is not None else utcnow()
             fact_scope = fact_read_scope(principal, allowed_lanes)
-            validity = fact_validity_clause(utcnow(), include_source=True)
+            validity = fact_validity_clause(view_time, include_source=True)
             # X-01（P0-A）：fact_atomic 不随 memory 软删除级联，一跳反查必须 JOIN
             # 回来源判存活，否则已归档记忆的隐私原文以 content 回流图谱联想。
             f_stmt = (
-                select(FactAtomic)
+                select(FactAtomic, MemoryItem)
                 .outerjoin(MemoryItem, col(FactAtomic.source_memory_id) == col(MemoryItem.id))
                 .where(fact_source_alive_clause())
                 .where(validity)
                 .where(col(FactAtomic.source_memory_id).in_(source_ids))
                 .where(FactAtomic.confidence >= min_edge_conf)
+                .where(
+                    fact_visibility_clause(
+                        principal, as_of=view_time, as_of_recorded=as_of_recorded
+                    )
+                )
             )
             if fact_scope is not None:
                 f_stmt = f_stmt.where(fact_scope)
-            facts = list(s.exec(f_stmt).all())
+            facts = [
+                fact
+                for fact, source in s.exec(f_stmt).all()
+                if fact_matches_temporal_view(
+                    fact, source=source, as_of=view_time, as_of_recorded=as_of_recorded
+                )
+            ]
 
             # 2. 沿 fact_entity 做二度拓扑实体扩散：若已命中事实，查询包含相同实体的其他原子事实
             all_fact_ids = [f.id for f in facts]
@@ -202,7 +310,7 @@ def expand_graph_associations(
                     if co_fact_ids:
                         # X-01（P0-A）：二度实体扩散同样必须判来源存活（同上一跳）
                         f2_stmt = (
-                            select(FactAtomic)
+                            select(FactAtomic, MemoryItem)
                             .outerjoin(
                                 MemoryItem,
                                 col(FactAtomic.source_memory_id) == col(MemoryItem.id),
@@ -211,10 +319,46 @@ def expand_graph_associations(
                             .where(validity)
                             .where(col(FactAtomic.id).in_(co_fact_ids))
                             .where(FactAtomic.confidence >= min_edge_conf)
+                            .where(
+                                fact_visibility_clause(
+                                    principal, as_of=view_time, as_of_recorded=as_of_recorded
+                                )
+                            )
                         )
                         if fact_scope is not None:
                             f2_stmt = f2_stmt.where(fact_scope)
-                        f2_facts = s.exec(f2_stmt.limit(max_expanded - len(facts))).all()
+                        f2_candidates = [
+                            fact
+                            for fact, source in s.exec(f2_stmt).all()
+                            if fact_matches_temporal_view(
+                                fact,
+                                source=source,
+                                as_of=view_time,
+                                as_of_recorded=as_of_recorded,
+                            )
+                        ]
+                        candidate_sources = {
+                            fact.source_memory_id for fact in f2_candidates if fact.source_memory_id
+                        }
+                        visible_sources = {
+                            memory.id
+                            for memory in _load_scoped_items(
+                                candidate_sources, session=s, **scope_kwargs
+                            )
+                        }
+                        allow_orphans = (
+                            namespace is None
+                            and allowed_lanes is None
+                            and not memory_types
+                            and domain in (None, "all")
+                            and shared_scope in (None, "all")
+                        )
+                        f2_facts = [
+                            fact
+                            for fact in f2_candidates
+                            if fact.source_memory_id in visible_sources
+                            or (fact.source_memory_id is None and allow_orphans)
+                        ][: max_expanded - len(facts)]
                         facts.extend(f2_facts)
 
             # 批量加载全部事实的实体投影，彻底消除循环内 N+1 查询
@@ -233,7 +377,7 @@ def expand_graph_associations(
                 expanded.append(
                     {
                         "memory_id": f.source_memory_id or f.id,
-                        "hop": 1 if f.source_memory_id in visited else 2,
+                        "hop": 1 if f.source_memory_id in accepted else 2,
                         "via_memory_id": f.source_memory_id or "fact_atomic",
                         "relation": f"wanbi:{f.predicate}",
                         "edge_confidence": f.confidence,
@@ -272,7 +416,7 @@ def _guard_associated_superseded(
     - 问句不带回看词、且取代它的新记忆就在本次响应里（primary 或联想面）→ 丢掉；
     - 否则保留，content 前加「[已更正：YYYY-MM-DD 起不再成立，仅作历史]」。
 
-    完璧事实条目（lane == "fact"）不在本闸范围：它们的时态边界由更正链
+    完璧事实条目（带 entities 字段，允许空列表）不在本闸范围：它们的时态边界由更正链
     级联对齐（late_correction 步骤 c），条目上也没有记忆级 lifecycle 字段。
     开关沿用 SHELL_HOOK_SUPERSEDED_GUARD；不改入参、不写库。
     """
@@ -285,7 +429,7 @@ def _guard_associated_superseded(
     mem_ids = [
         a.get("memory_id")
         for a in associated
-        if isinstance(a, dict) and a.get("lane") != "fact" and a.get("memory_id")
+        if isinstance(a, dict) and "entities" not in a and a.get("memory_id")
     ]
     if not mem_ids:
         return associated
@@ -330,7 +474,7 @@ def _guard_associated_superseded(
     out: list[dict] = []
     dropped = 0
     for a in associated:
-        mid = a.get("memory_id") if isinstance(a, dict) and a.get("lane") != "fact" else None
+        mid = a.get("memory_id") if isinstance(a, dict) and "entities" not in a else None
         meta = superseded.get(mid) if mid else None
         if meta is None:
             out.append(a)
@@ -355,26 +499,49 @@ def graph_augmented_search(
     session: Session | None = None,
     allowed_lanes: list[str] | None = None,
     principal=None,
+    *,
+    namespace: str | None = None,
+    as_of=None,
+    time_from=None,
+    time_to=None,
+    as_of_recorded=None,
+    memory_types: list[str] | None = None,
+    shared_scope: str | None = None,
 ) -> dict:
     """图增强混合检索：混合初筛 + 拓扑二度联想。
 
-    归属（票 `.scratch/readside-gaps/17`）：`principal` 要传给**两处**——
-    `hybrid_search` 与 `expand_graph_associations`。此前一处都不传：
-    初筛结果本身就没收窄（票 15 修的 `vector_owner_filter` 到不了这里），
-    种子集带着别人的记忆，图那一层再漏一次。
+    请求范围与主体授权先取交集，再传给主搜索和图扩展；缺身份按 default
+    收敛。显式时间视图保留历史值，不套当前态更正闸。
     """
-    bound_lanes = read_lanes(principal)
-    lanes = allowed_lanes
-    if bound_lanes is not None:
-        lanes = [lane for lane in bound_lanes if lanes is None or lane in lanes]
-    # 1. 混合检索初筛
+    namespace = validate_optional_namespace(namespace)
+    principal = _converge_principal(principal)
+    allowed_lanes = _effective_lanes(principal, allowed_lanes)
+    if allowed_lanes == []:
+        return {"query": query, "primary_results": [], "associated_memories": []}
+    scope_kwargs = {
+        name: value
+        for name, value in {
+            "namespace": namespace,
+            "as_of": as_of,
+            "time_from": time_from,
+            "time_to": time_to,
+            "as_of_recorded": as_of_recorded,
+            "memory_types": memory_types,
+            "shared_scope": shared_scope,
+        }.items()
+        if value is not None
+    }
+    hybrid_kwargs = dict(scope_kwargs)
+    if allowed_lanes is not None:
+        hybrid_kwargs["lanes"] = allowed_lanes
+    # 1. 混合检索初筛，调用方范围在正文进入远程重排前生效。
     primary_results = hybrid_search(
         query=query,
         top_k=top_k,
         domain=domain,
-        lanes=lanes,
         session=session,
         principal=principal,
+        **hybrid_kwargs,
     )
     if isinstance(primary_results, tuple):
         primary_results = primary_results[0]
@@ -386,8 +553,33 @@ def graph_augmented_search(
             user_id=item.get("memory", {}).get("user_id"),
             tenant_id=item.get("memory", {}).get("tenant_id"),
             lane=item.get("memory", {}).get("lane"),
-            allowed_lanes=lanes,
+            allowed_lanes=allowed_lanes,
         )
+    ]
+
+    primary_ids = [item.get("id") or item.get("memory", {}).get("id") for item in primary_results]
+    visible_ids = {
+        memory.id
+        for memory in _load_scoped_items(
+            primary_ids,
+            memory_types=memory_types,
+            lanes=allowed_lanes,
+            domain=domain,
+            shared_scope=shared_scope,
+            as_of=as_of,
+            time_from=time_from,
+            time_to=time_to,
+            as_of_recorded=as_of_recorded,
+            params=RetrievalParams(),
+            principal=principal,
+            session=session,
+            namespace=namespace,
+        )
+    }
+    primary_results = [
+        item
+        for item in primary_results
+        if (item.get("id") or item.get("memory", {}).get("id")) in visible_ids
     ]
 
     # 2. 提取种子 ID
@@ -403,26 +595,26 @@ def graph_augmented_search(
         max_hops=max_hops,
         min_edge_conf=min_edge_conf,
         session=session,
-        allowed_lanes=lanes,
+        allowed_lanes=allowed_lanes,
         principal=principal,
+        **({"domain": domain} if domain is not None else {}),
+        **scope_kwargs,
     )
 
-    # 4. 更正闸（v0.68 票 13 病灶 5）：graph_expand 的 primary_results 与 /search
-    # 同形漏 superseded 行（探针 `.scratch/_t13_probe_graph_expand_supersede.py`
-    # 实锤 primary ids 含被取代旧值；立案探针读错返回键误判未复现，本轮实测翻案）。
-    # 种子取自授权范围过滤后、更正闸之前的集合；更正闸只管输出面。本函数无
-    # 时效视图参数，无需 temporal 跳过分支；开关沿用 SHELL_HOOK_SUPERSEDED_GUARD
-    # （闸本体自检，与 /search、MCP、shell_hook 同一开关）。
+    # 种子取自授权过滤后、更正闸之前；当前态输出使用更正闸，显式历史视图跳过。
     from lantai.retrieval.supersede import _apply_supersede_guard
 
-    primary_results = _apply_supersede_guard(primary_results, query)
+    has_time_view = any(value is not None for value in (as_of, time_from, time_to, as_of_recorded))
+    if not has_time_view:
+        primary_results = _apply_supersede_guard(primary_results, query)
 
     # 5. 更正闸·联想面（巡检 2026-11-07 22:00）：票 13 只给 primary_results 套了闸，
     # 可 `late_correction.apply_supersede_correction` 会写一条 new → old 的
     # `supersedes` 边——新值一进种子，旧值就沿这条边以 hop=1 回到
     # associated_memories，正文裸返、不带任何标记（旧值 status 仍是 active，
     # 邻居判定只看 status）。同一响应里 primary 刚丢掉的旧值又从联想面回来了。
-    associated = _guard_associated_superseded(associated, primary_results, query, session)
+    if not has_time_view:
+        associated = _guard_associated_superseded(associated, primary_results, query, session)
 
     return {
         "query": query,

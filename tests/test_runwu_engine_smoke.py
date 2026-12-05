@@ -8,10 +8,13 @@ v0.39「润物」自适应认知装载引擎 RunwuEngine 冒烟测试（全不 m
 - 绝不 mock 被测函数内部逻辑。
 """
 
+from datetime import timedelta
+
 import pytest
 from sqlmodel import Session, SQLModel, create_engine
 
 from lantai.core.ids import new_id
+from lantai.core.time import utcnow
 from lantai.models.tables import CognitiveRole, ConflictEvent, FailureRecord, MemoryItem
 from lantai.runtime.runwu import RunwuEngine, RunwuSummary
 
@@ -180,3 +183,137 @@ def test_seam4_runwu_integrates_probes(db_session: Session):
     compact = engine.format_compact(summary)
     assert "待求证:" in compact or "待确认:" in compact
     assert "张三" in compact
+
+
+@pytest.mark.parametrize(
+    ("state", "default_keeps_legacy"),
+    [
+        pytest.param("superseded", True, id="superseded"),
+        pytest.param("future", True, id="future"),
+        pytest.param("retired", False, id="retired"),
+    ],
+)
+def test_runwu_current_only_preserves_default_rule_visibility(
+    db_session: Session, state: str, default_keeps_legacy: bool
+) -> None:
+    """Opt-in current rules must preserve the standalone summary's legacy default."""
+    now = utcnow()
+    common = {
+        "role": CognitiveRole.RULE,
+        "status": "active",
+        "confidence": 0.95,
+        "user_id": "user_alpha",
+        "tenant_id": "tenant_1",
+        "valid_from": now - timedelta(days=1),
+    }
+    legacy_state = (
+        {"valid_from": now + timedelta(days=1)}
+        if state == "future"
+        else {"lifecycle_status": state}
+    )
+    db_session.add_all(
+        [
+            MemoryItem(id="visible-rule", content="policy visible_rule", **common),
+            MemoryItem(
+                id="legacy-rule",
+                content="policy legacy_rule",
+                **{**common, **legacy_state},
+            ),
+        ]
+    )
+    db_session.commit()
+
+    engine = RunwuEngine(db=db_session)
+    current_rules = {"policy visible_rule"}
+    default_rules = (
+        {"policy visible_rule", "policy legacy_rule"} if default_keeps_legacy else current_rules
+    )
+    for options, expected in (
+        ({}, default_rules),
+        ({"current_only": False}, default_rules),
+        ({"current_only": True}, current_rules),
+    ):
+        summary = engine.extract_summary(
+            task="policy",
+            user_id="user_alpha",
+            tenant_id="tenant_1",
+            max_rules=2,
+            max_failures=0,
+            max_probes=0,
+            **options,
+        )
+        assert set(summary.rules) == expected, options
+
+
+@pytest.mark.parametrize(
+    ("probe_source", "state"),
+    [
+        pytest.param("fuzzy", "superseded", id="fuzzy-superseded"),
+        pytest.param("fuzzy", "future", id="fuzzy-future"),
+        pytest.param("fuzzy", "retired", id="fuzzy-retired"),
+        pytest.param("conflict", "superseded", id="conflict-superseded"),
+        pytest.param("conflict", "future", id="conflict-future"),
+        pytest.param("conflict", "retired", id="conflict-retired"),
+    ],
+)
+def test_runwu_current_only_preserves_default_probe_visibility(
+    db_session: Session, probe_source: str, state: str
+) -> None:
+    """Standalone probes retain active legacy rows, including retired observations."""
+    now = utcnow()
+    common = {
+        "role": CognitiveRole.OBSERVATION,
+        "status": "active",
+        "confidence": 0.4 if probe_source == "fuzzy" else 0.95,
+        "user_id": "user_alpha",
+        "tenant_id": "tenant_1",
+        "valid_from": now - timedelta(days=1),
+    }
+    legacy_state = (
+        {"valid_from": now + timedelta(days=1)}
+        if state == "future"
+        else {"lifecycle_status": state}
+    )
+    db_session.add_all(
+        [
+            MemoryItem(id="visible-probe", content="policy visible_probe", **common),
+            MemoryItem(
+                id="legacy-probe",
+                content="policy legacy_probe",
+                **{**common, **legacy_state},
+            ),
+        ]
+    )
+    if probe_source == "conflict":
+        db_session.add_all(
+            [
+                ConflictEvent(
+                    id=f"conflict-{memory_id}",
+                    memory_id=memory_id,
+                    incoming_ref="policy revised value",
+                    status="open",
+                )
+                for memory_id in ("visible-probe", "legacy-probe")
+            ]
+        )
+    db_session.commit()
+
+    engine = RunwuEngine(db=db_session)
+    for options, keeps_legacy in (
+        ({}, True),
+        ({"current_only": False}, True),
+        ({"current_only": True}, False),
+    ):
+        summary = engine.extract_summary(
+            task="policy",
+            user_id="user_alpha",
+            tenant_id="tenant_1",
+            max_rules=0,
+            max_failures=0,
+            max_probes=2,
+            char_budget=4096,
+            **options,
+        )
+        assert any("visible_probe" in prompt for prompt in summary.probes), options
+        assert any("legacy_probe" in prompt for prompt in summary.probes) is keeps_legacy, options
+        assert len(summary.probes) == (2 if keeps_legacy else 1), options

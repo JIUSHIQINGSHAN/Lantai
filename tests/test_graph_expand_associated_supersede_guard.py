@@ -56,6 +56,61 @@ class TestAssociatedSupersedeGuard:
         assert "mem_old" not in _primary_ids(ret)
         assert _assoc(ret, "mem_old") == [], ret["associated_memories"]
 
+    def test_wanbi_named_memory_edge_cannot_bypass_guard(self, corrected_env):
+        from sqlmodel import select
+
+        from lantai.models.tables import MemoryEdge
+
+        session_factory, _ = corrected_env
+        with session_factory() as session:
+            edge = session.exec(
+                select(MemoryEdge).where(
+                    MemoryEdge.source_memory_id == "mem_new",
+                    MemoryEdge.target_memory_id == "mem_old",
+                    MemoryEdge.relation == "supersedes",
+                )
+            ).one()
+            edge.relation = "wanbi:custom"
+            session.add(edge)
+            session.commit()
+
+        ret = _graph(Q_NEW_ONLY, top_k=1)
+
+        assert _primary_ids(ret) == ["mem_new"]
+        assert _assoc(ret, "mem_old") == [], ret["associated_memories"]
+
+    def test_atomic_fact_without_entities_keeps_its_own_temporal_contract(self, corrected_env):
+        from lantai.models.tables import FactAtomic, MemoryItem
+
+        session_factory, _ = corrected_env
+        fact_text = "independent current atomic statement"
+        with session_factory() as session:
+            source = session.get(MemoryItem, "mem_old")
+            assert source.lifecycle_status == "superseded" and source.superseded_by == "mem_new"
+            assert source.valid_to is not None
+            # Keep the source temporally valid so this case isolates the fact guard.
+            source.valid_to = None
+            session.add(source)
+            session.add(
+                FactAtomic(
+                    id="current-fact-without-entities",
+                    statement=fact_text,
+                    predicate="independent",
+                    confidence=0.9,
+                    source_memory_id="mem_old",
+                )
+            )
+            session.commit()
+
+        ret = _graph(Q_NEW_ONLY, top_k=1)
+
+        assert _primary_ids(ret) == ["mem_new"]
+        hits = _assoc(ret, "mem_old")
+        assert len(hits) == 1, ret["associated_memories"]
+        assert hits[0]["relation"] == "wanbi:independent"
+        assert hits[0]["entities"] == []
+        assert hits[0]["content"] == fact_text
+
     def test_no_raw_old_text_anywhere_in_response(self, corrected_env):
         ret = _graph(Q_NEW_ONLY, top_k=5)
         for a in ret.get("associated_memories", []):
@@ -136,6 +191,7 @@ class TestGuardHelperUnit:
             "content": "用户 住在 武汉",
             "lane": "fact",
             "domain": "entity_network",
+            "entities": [],
         }
         plain = dict(self._old_entry(), memory_id="mem_new", content="新值")
         out = self._call([fact, plain], [], Q_CURRENT)

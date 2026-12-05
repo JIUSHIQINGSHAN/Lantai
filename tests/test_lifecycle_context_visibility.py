@@ -172,7 +172,7 @@ def test_context_failures_respect_tenant_and_preserve_legacy_rows(param_env):
         ]
     ]
 
-    context = _build(session_factory, rows, _principal())
+    context = _build(session_factory, rows, _principal(agent_id=None, allowed_lanes=None))
 
     assert {record["id"] for record in context.failures} == {"own-failure", "legacy-failure"}
     prompt = context.to_prompt()
@@ -180,6 +180,11 @@ def test_context_failures_respect_tenant_and_preserve_legacy_rows(param_env):
     assert "lesson legacy-failure" in prompt
     assert "foreign-tenant-failure" not in prompt
     assert "foreign-user-failure" not in prompt
+
+    scoped_context = _build(session_factory, [], _principal())
+    assert scoped_context.failures == []
+    assert "lesson own-failure" not in scoped_context.to_prompt()
+    assert "lesson legacy-failure" not in scoped_context.to_prompt()
 
 
 @pytest.mark.parametrize("role", ["user", "admin", "system"])

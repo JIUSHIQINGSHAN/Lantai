@@ -224,6 +224,11 @@ class Settings(BaseSettings):
         "exploratory": 20,
     }
     DEFAULT_INTENT: str = "fact_lookup"
+    # LightMem 两阶段检索：默认关闭，开启后允许一次有界的查询计划调用。
+    LIGHTMEM_SEARCH_ENABLED: bool = False
+    LIGHTMEM_MAX_HYPOTHESES: int = 3
+    LIGHTMEM_QUERY_PLAN_TIMEOUT: float = 1.5
+    LIGHTMEM_GRAPH_ENABLED: bool = False
 
     # 向量存储配置（默认 Chromadb 内嵌，无需外部依赖）
     VECTOR_STORE_TYPE: str = "chromadb"

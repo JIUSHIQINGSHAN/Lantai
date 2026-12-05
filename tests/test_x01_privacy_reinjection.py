@@ -126,14 +126,35 @@ class TestGraphRetrieverSourceAlive:
         assert ALIVE_FACT in str(exp)
 
     def test_sourceless_fact_still_expands(self, param_env):
-        """契约：`source_memory_id IS NULL` 的事实不受来源约束影响。"""
+        """无细分范围时，`source_memory_id IS NULL` 的事实保留旧兼容。"""
         _session_factory, engine = param_env
         _memory(engine, "m-bank", ALIVE_MEM)
         _fact(engine, "f-bank", ALIVE_FACT, "m-bank")
         _fact(engine, "f-none", SOURCELESS_FACT, None)
         with Session(engine) as s:
-            exp = expand_graph_associations(["m-bank"], principal=_principal(), session=s)
+            exp = expand_graph_associations(
+                ["m-bank"], principal=Principal(user_id="u1", allowed_lanes=None), session=s
+            )
         assert SOURCELESS_FACT in str(exp), f"无来源事实被误杀: {exp!r}"
+
+    @pytest.mark.parametrize("scope", ["namespace", "caller_lanes", "principal_lanes"])
+    def test_sourceless_fact_is_rejected_when_scope_cannot_be_proven(self, param_env, scope):
+        _session_factory, engine = param_env
+        _memory(engine, "m-bank", ALIVE_MEM)
+        _fact(engine, "f-bank", ALIVE_FACT, "m-bank")
+        _fact(engine, "f-none", SOURCELESS_FACT, None)
+        principal = Principal(
+            user_id="u1", allowed_lanes=["general"] if scope == "principal_lanes" else None
+        )
+        options = {}
+        if scope == "namespace":
+            options["namespace"] = "default"
+        elif scope == "caller_lanes":
+            options["allowed_lanes"] = ["general"]
+        with Session(engine) as s:
+            exp = expand_graph_associations(["m-bank"], principal=principal, session=s, **options)
+        assert SOURCELESS_FACT not in str(exp), f"无法证明范围的事实被扩散: {exp!r}"
+        assert ALIVE_FACT in str(exp), f"合法有来源事实被误杀: {exp!r}"
 
 
 # ── 2. 探颐：模糊事实与冲突可见性 ──────────────────────────────

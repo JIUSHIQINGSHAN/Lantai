@@ -63,6 +63,7 @@ def build_cognitive_summary(
                 max_probes=max_probes,
                 char_budget=char_budget,
                 principal=principal,
+                current_only=True,
             )
             return engine.format_compact(summary, budget=char_budget)
     except Exception:
@@ -118,13 +119,43 @@ class CognitiveMiddleware:
                     headers.get(b"x-tenant-id", b"").decode("utf-8", errors="ignore").strip()
                     or None
                 )
-                summary = build_cognitive_summary(
-                    task=task_header, user_id=raw_user, tenant_id=raw_tenant
-                )
-                encoded = encode_cognitive_header(summary)
 
                 async def send_with_cognitive(message):
-                    if message["type"] == "http.response.start" and encoded:
+                    # Routes can suppress an ambient summary whose scope or time
+                    # cannot satisfy their validated request. Wait for that decision.
+                    state = scope.get("state", {})
+                    suppress = state.get("suppress_cognitive_summary", False)
+                    principal = state.get("cognitive_summary_principal")
+                    if principal is not None:
+                        from lantai.core.acl import viewer_of
+
+                        suppress = suppress or (
+                            getattr(principal, "allowed_lanes", None) is not None
+                            or getattr(principal, "agent_id", None) is not None
+                            or (raw_user or "default") != viewer_of(principal)
+                            or (
+                                getattr(principal, "tenant_id", None) is not None
+                                and raw_tenant != principal.tenant_id
+                            )
+                        )
+                    response_scope_invalid = (
+                        path_within(scope, "/search") or path_within(scope, "/cognitive/context")
+                    ) and (message.get("status", 200) >= 400 or principal is None)
+                    if (
+                        message["type"] == "http.response.start"
+                        and not suppress
+                        and not response_scope_invalid
+                    ):
+                        summary = build_cognitive_summary(
+                            task=task_header,
+                            user_id=raw_user,
+                            tenant_id=raw_tenant,
+                            principal=principal,
+                        )
+                        encoded = encode_cognitive_header(summary)
+                    else:
+                        encoded = ""
+                    if encoded:
                         # 追加 X-Cognitive-Context header
                         headers_list = list(message.get("headers", []))
                         headers_list.append((b"x-cognitive-context", encoded.encode("ascii")))

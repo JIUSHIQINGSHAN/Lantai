@@ -94,10 +94,12 @@ class RunwuEngine:
         max_probes: int = 1,
         char_budget: int | None = None,
         principal: Principal | None = None,
+        current_only: bool = False,
     ) -> RunwuSummary:
         """从存储中提取关键规则、历史教训与求证探针，生成认知摘要。"""
         budget = char_budget if char_budget is not None else self.default_char_budget
         session, should_close = self._get_session()
+        legacy_default = principal is None and not current_only
         scope = principal or Principal(user_id=user_id, tenant_id=tenant_id)
         user_id = scope.user_id
         tenant_id = scope.tenant_id
@@ -111,6 +113,8 @@ class RunwuEngine:
             ):
                 return False
             if item.valid_from is not None and _ensure_utc(item.valid_from) > now:
+                return False
+            if scope.allowed_lanes is not None and item.lane not in scope.allowed_lanes:
                 return False
             if scope.is_admin or viewer == SYSTEM_VIEWER:
                 return True
@@ -154,6 +158,12 @@ class RunwuEngine:
                 MemoryItem.status == "active",
                 MemoryItem.role.in_(rule_roles),  # type: ignore[attr-defined]
             )
+            if current_only:
+                stmt = stmt.where(
+                    MemoryItem.lifecycle_status.notin_(
+                        [LifecycleStatus.SUPERSEDED, LifecycleStatus.RETIRED]
+                    )
+                )
             if tenant_id is not None:
                 stmt = stmt.where(MemoryItem.tenant_id == tenant_id)
             # 票 57：user_id 缺省（MCP 无身份）收敛 "default"——规则不再跨用户
@@ -162,9 +172,15 @@ class RunwuEngine:
                 stmt = stmt.where((MemoryItem.user_id == viewer) | (MemoryItem.user_id.is_(None)))
 
             items = session.exec(stmt).all()
+            if current_only:
+                from lantai.retrieval.hybrid import _chronos_filter
+
+                items = _chronos_filter(items)
             scored_items = []
             for item in items:
-                if not _visible_memory(item):
+                if item.lifecycle_status == LifecycleStatus.RETIRED or (
+                    not legacy_default and not _visible_memory(item)
+                ):
                     continue
                 score = (
                     self._calculate_relevance(item.content, task) + (item.confidence or 0.8) * 0.5
@@ -178,7 +194,8 @@ class RunwuEngine:
                     raw_rules.append((item, c))
 
             # 2. 失败记录提取（FailureRecord）
-            if max_failures > 0:
+            # 失败记录没有 Agent/泳道列，无法兑现细分归属时不注入。
+            if max_failures > 0 and scope.agent_id is None and scope.allowed_lanes is None:
                 # 票 61：failures 轨归属收敛——此前全库裸拉，A 的失败教训进
                 # B 的摘要。user 口径与上方 rules 轨（票 57）同一形状：None
                 # （MCP 无身份）收敛 "default"；显式系统身份全表（worker 刻意）；
@@ -224,8 +241,31 @@ class RunwuEngine:
                         user_id=user_id,
                         query=task,
                         limit=max_probes,
-                        memory_filter=_visible_memory,
+                        memory_filter=None if legacy_default else _visible_memory,
                     )
+                    if current_only and probes:
+                        probe_stmt = select(MemoryItem).where(
+                            MemoryItem.id.in_([probe.memory_id for probe in probes]),
+                            MemoryItem.status == "active",
+                            MemoryItem.lifecycle_status.notin_(
+                                [LifecycleStatus.SUPERSEDED, LifecycleStatus.RETIRED]
+                            ),
+                        )
+                        if viewer != SYSTEM_VIEWER:
+                            probe_stmt = probe_stmt.where(
+                                (MemoryItem.user_id == viewer) | (MemoryItem.user_id.is_(None))
+                            )
+                            if tenant_id is not None:
+                                probe_stmt = probe_stmt.where(
+                                    (MemoryItem.tenant_id == tenant_id)
+                                    | (MemoryItem.tenant_id.is_(None))
+                                )
+                        from lantai.retrieval.hybrid import _chronos_filter
+
+                        visible_ids = {
+                            item.id for item in _chronos_filter(session.exec(probe_stmt).all())
+                        }
+                        probes = [probe for probe in probes if probe.memory_id in visible_ids]
                     prompts = tanyi.generate_clarification_prompts(probes)
                     for p in prompts[:max_probes]:
                         prompt_str = p if isinstance(p, str) else p.get("prompt", str(p))

@@ -33,6 +33,7 @@ from typing import Any
 from fastapi import HTTPException
 from pydantic import ValidationError
 
+from lantai.core.acl import validate_optional_namespace
 from lantai.core.attribution import (
     ATTRIBUTION_META_KEY,
     attribution_dict,
@@ -219,6 +220,18 @@ def _validated_attribution(value) -> dict | None:
         raise ValueError("invalid attribution") from None
 
 
+def _temporal_search_params(params: dict) -> dict:
+    from datetime import datetime
+
+    result = {}
+    for key in ("as_of", "as_of_recorded", "time_from", "time_to"):
+        value = params.get(key)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"{key} must be an ISO 8601 string")
+        result[key] = datetime.fromisoformat(value) if value is not None else None
+    return result
+
+
 def handle_search(params: dict) -> dict:
     query = params.get("query", "")
     if not isinstance(query, str) or not (1 <= len(query) <= 8000):
@@ -226,6 +239,7 @@ def handle_search(params: dict) -> dict:
     top_k = params.get("top_k", 5)
     if not isinstance(top_k, int) or isinstance(top_k, bool) or not (1 <= top_k <= 100):
         raise ValueError("top_k must be an int in [1, 100]")
+    namespace = validate_optional_namespace(params.get("namespace"))
     force = bool(params.get("force", False))
     # Per-call labels affect only retrieval events, never Principal/read scope.
     attribution = _validated_attribution(params.get("attribution"))
@@ -253,21 +267,14 @@ def handle_search(params: dict) -> dict:
         return {"results": [], "gate": gate, "event_id": event_id}
     domain = params.get("domain")
     # 更漏（ADR-0048/票 11）：时效视图参数透传——全部缺省 = 现行行为不变
-    from datetime import datetime as _dt
-
-    def _parse_dt(v):
-        if v is None:
-            return None
-        if not isinstance(v, str):
-            raise ValueError("as_of/time_from/time_to must be ISO 8601 strings")
-        return _dt.fromisoformat(v)
-
-    temporal_kwargs = {
-        "as_of": _parse_dt(params.get("as_of")),
-        "as_of_recorded": _parse_dt(params.get("as_of_recorded")),
-        "time_from": _parse_dt(params.get("time_from")),
-        "time_to": _parse_dt(params.get("time_to")),
-    }
+    temporal_kwargs = _temporal_search_params(
+        {
+            "as_of": params.get("as_of"),
+            "as_of_recorded": params.get("as_of_recorded"),
+            "time_from": params.get("time_from"),
+            "time_to": params.get("time_to"),
+        }
+    )
     import time
 
     t0 = time.perf_counter()
@@ -284,6 +291,7 @@ def handle_search(params: dict) -> dict:
         principal=principal,
         shared_scope=params.get("shared_scope"),
         **temporal_kwargs,
+        **({"namespace": namespace} if namespace is not None else {}),
     )
     # 更正闸（v0.68 票 02）：MCP search 面此前没有注入面的 supersede 处理，
     # 被取代旧说与当前值并列裸返回。语义对齐 shell_hook 注入面（闸在 _try_log
@@ -327,8 +335,15 @@ def handle_search(params: dict) -> dict:
         from lantai.llm.fence import FENCE_DECLARATION
 
         ret["data_fence_notice"] = FENCE_DECLARATION
-    # The ambient summary is current-only; it cannot describe a historical view.
-    if any(value is not None for value in temporal_kwargs.values()):
+    # This separate summary engine cannot enforce an explicit search scope or time.
+    if (
+        namespace is not None
+        or domain
+        or params.get("shared_scope")
+        or any(value is not None for value in temporal_kwargs.values())
+        or getattr(principal, "allowed_lanes", None) is not None
+        or getattr(principal, "agent_id", None) is not None
+    ):
         return ret
     # v0.4 Cognitive Middleware: 自动注入认知上下文摘要（无需 Agent 显式调用心斋）
     try:
@@ -1613,6 +1628,7 @@ def handle_cognitive_context(params: dict) -> dict:
         raise ValueError("task must be a string")
     if not isinstance(top_k, int) or isinstance(top_k, bool) or not (1 <= top_k <= 50):
         raise ValueError("top_k must be an int in [1, 50]")
+    namespace = validate_optional_namespace(params.get("namespace"))
 
     from lantai.cognition.context import CognitiveContextBuilder
     from lantai.storage import db
@@ -1622,7 +1638,11 @@ def handle_cognitive_context(params: dict) -> dict:
     # 泄漏面直接是模型上下文（票 readside-gaps/03）
     principal = _principal_from_params(params)
     with db.get_session() as s:
-        builder = CognitiveContextBuilder(s, principal=principal)
+        builder = CognitiveContextBuilder(
+            s,
+            principal=principal,
+            **({"namespace": namespace} if namespace is not None else {}),
+        )
         ctx = builder.build(task=task, top_k=top_k)
         res = {
             "task": ctx.task,
@@ -1729,6 +1749,18 @@ def handle_graph_expand_search(params: dict) -> dict:
     max_hops = int(params.get("max_hops", 2))
     min_edge_conf = float(params.get("min_edge_conf", 0.5))
     domain = params.get("domain")
+    namespace = validate_optional_namespace(params.get("namespace"))
+    temporal_kwargs = _temporal_search_params(
+        {
+            "as_of": params.get("as_of"),
+            "as_of_recorded": params.get("as_of_recorded"),
+            "time_from": params.get("time_from"),
+            "time_to": params.get("time_to"),
+        }
+    )
+    view_kwargs = {key: value for key, value in temporal_kwargs.items() if value is not None}
+    if namespace is not None:
+        view_kwargs["namespace"] = namespace
     from lantai.retrieval.graph_retriever import graph_augmented_search
 
     return graph_augmented_search(
@@ -1738,6 +1770,7 @@ def handle_graph_expand_search(params: dict) -> dict:
         min_edge_conf=min_edge_conf,
         domain=domain,
         principal=_principal_from_params(params),
+        **view_kwargs,
     )
 
 
@@ -2390,6 +2423,10 @@ TOOLS = {
                 "agent_id": {"type": "string"},
                 "federation_id": {"type": "string"},
                 "query": {"type": "string", "description": "搜索查询"},
+                "namespace": {
+                    "type": "string",
+                    "description": "可选空间精确匹配；不传时在授权范围内跨空间检索",
+                },
                 "top_k": {"type": "integer", "default": 5, "description": "返回条数 [1, 100]"},
                 "domain": {
                     "type": "string",
@@ -2433,6 +2470,14 @@ TOOLS = {
             "properties": {
                 "user_id": _USER_ID_PARAM,
                 "query": {"type": "string", "description": "检索查询文本"},
+                "namespace": {
+                    "type": "string",
+                    "description": "可选空间精确匹配；不传时在授权范围内跨空间检索",
+                },
+                "as_of": {"type": "string", "description": "历史时点视图（ISO 8601）"},
+                "as_of_recorded": {"type": "string", "description": "记录时点截断（ISO 8601）"},
+                "time_from": {"type": "string", "description": "事件窗口起点（ISO 8601）"},
+                "time_to": {"type": "string", "description": "事件窗口终点（ISO 8601）"},
                 "top_k": {"type": "integer", "default": 5, "description": "初筛数量"},
                 "max_hops": {"type": "integer", "default": 2, "description": "图扩散跳数 [1, 3]"},
                 "min_edge_conf": {"type": "number", "default": 0.5, "description": "边最低置信度"},
@@ -3558,6 +3603,10 @@ TOOLS = {
             "type": "object",
             "properties": {
                 "user_id": _USER_ID_PARAM,
+                "namespace": {
+                    "type": "string",
+                    "description": "可选空间精确匹配；不传时在授权范围内跨空间读取",
+                },
                 "task": {"type": "string", "default": "", "description": "当前任务描述或目标"},
                 "top_k": {
                     "type": "integer",

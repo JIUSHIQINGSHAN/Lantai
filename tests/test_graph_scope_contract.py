@@ -363,10 +363,13 @@ def test_direct_facts_apply_source_lanes_and_empty_bindings(param_env, method):
                 return get_facts_by_entity(s, "scopeaudit", principal=principal)
             return get_facts_by_predicate(s, "scope_relation", principal=principal)
 
-        assert {fact["id"] for fact in read(_principal(["general"]))} == {
+        unrestricted = Principal(user_id="alice", tenant_id="tenant-a", allowed_lanes=None)
+        assert {fact["id"] for fact in read(unrestricted)} == {
             "own-fact",
+            "private-fact",
             "sourceless-fact",
         }
+        assert {fact["id"] for fact in read(_principal(["general"]))} == {"own-fact"}
         assert read(_principal([])) == []
 
 
