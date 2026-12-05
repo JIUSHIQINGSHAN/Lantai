@@ -222,6 +222,42 @@ class TestHookEventExtraction:
         assert peek_hook_event(json.dumps({"hook_event_name": ["SessionStart"]})) == ""
 
 
+class TestLifecycleRouting:
+    @pytest.mark.parametrize(
+        "event", ["Stop", "SessionEnd", "PreCompact", "SubagentStop", "Notification"]
+    )
+    @pytest.mark.parametrize(
+        "query_fields", [{}, {"prompt": "部署怎么做"}], ids=["no-query", "prompt"]
+    )
+    def test_non_injection_lifecycle_event_is_noop(self, event, query_fields):
+        """生命周期事件保留事件名和空查询，不再误分类为检索请求。"""
+        req = parse_host_request(json.dumps({"hook_event_name": event, **query_fields}))
+        assert req is not None
+        assert req.action == "noop"
+        assert req.query == ""
+        assert req.event == event
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"type": "dialogue", "text": "记住：开会", "session_id": "s1", "turn": 2},
+            {"type": "backfill", "event_id": "rev_1", "used_ids": ["m1"]},
+            {"type": "retrieval_veto", "event_id": "rev_1"},
+            {"type": "checkpoint"},
+            {"type": "checkpoint_write", "session_id": "s1", "blocks": {"a": "b"}},
+        ],
+    )
+    def test_explicit_control_action_takes_priority_over_stop(self, payload):
+        """Stop 不拦截显式控制动作，字段校验和写路径契约继续由原分支处理。"""
+        req = parse_host_request(json.dumps({**payload, "hook_event_name": "Stop"}))
+        assert req is not None
+        assert req.action == payload["type"]
+        assert req.event == "Stop"
+        for key, value in payload.items():
+            if key != "type":
+                assert getattr(req, key) == (tuple(value) if key == "used_ids" else value)
+
+
 class TestSessionStartRouting:
     """票 .scratch/multi-client-adaptation-20261124/issues/01：
 

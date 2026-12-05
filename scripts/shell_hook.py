@@ -53,6 +53,7 @@ from lantai.integrations.host_protocol import (
     ACTION_CHECKPOINT,
     ACTION_CHECKPOINT_WRITE,
     ACTION_DIALOGUE,
+    ACTION_NOOP,
     ACTION_QUERY,
     ACTION_VETO,
     parse_host_request,
@@ -855,7 +856,7 @@ def _handle_one(raw: str) -> dict:
 def _dispatch_one(raw: str) -> dict:
     """归一化 → 分发到 handler + 超时包装（宿主无关）。"""
     req = parse_host_request(raw)
-    if req is None:
+    if req is None or req.action == ACTION_NOOP:
         return {}
 
     if req.action == ACTION_DIALOGUE:

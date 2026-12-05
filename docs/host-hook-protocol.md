@@ -46,9 +46,10 @@ stdout: {"context": "...", "evidence": [...], "event_id": "rev_...", "request_id
 （Hermes、手工帧）时回落到本表宿主默认值，旧行为逐字不变。
 
 只有**注入白名单**事件会被包装：`SessionStart` / `UserPromptSubmit` / `SubagentStart`。
-其余事件（`Stop` / `SessionEnd` / `PreCompact` …）即便 handler 返回了 `context` 也原样
-返回、不注入——宿主要在那些时点注入只会往对话里灌噪音，而兰台对无 `prompt` 的帧会
-回落成空查询产出画像兜底帧。
+未指定显式控制动作的 `Stop` / `SessionEnd` / `PreCompact` / `SubagentStop` /
+`Notification` 帧归为内部 `noop` 动作，立即返回 `{}`，不调用上下文构建或启动后台线程；
+此分类与 `LANTAI_HOST` 无关。显式控制动作（如 `backfill` / `dialogue`）仍优先处理，
+控制面应答原样返回。其他非白名单事件保留既有宿主守卫与响应适配行为。
 
 **`SessionStart` 帧自动读底本**：该事件不带 `prompt`，若按空查询回落，只会拿到画像
 兜底帧。故「声明了 `SessionStart` 且确实没有查询串」的帧转 `checkpoint` 动作，注入上次
@@ -81,11 +82,14 @@ stdout: {"context": "...", "evidence": [...], "event_id": "rev_...", "request_id
 ## 2. 动作（actions）
 
 请求按 `type` 字段分派；**无 `type` 或 `type` 未匹配时回落 `query`**（例外：声明了
-`hook_event_name == "SessionStart"` 且没有查询串的帧转到 `checkpoint`）。
+`hook_event_name == "SessionStart"` 且没有查询串的帧转到 `checkpoint`；上述五种非注入
+生命周期事件转到 `noop`）。显式控制动作优先于这些事件分类；Hermes 的 `pre_llm_call`
+查询及其他事件的既有空查询语义不变。
 
 | 动作 | 触发 | 用途 |
 |---|---|---|
 | `query`（缺省） | 无 `type`，或 `type` 未匹配（查询字段缺省按空查询处理） | 检索并注入上下文（读路径） |
+| `noop`（内部分类） | 无匹配控制动作，且事件为 `Stop` / `SessionEnd` / `PreCompact` / `SubagentStop` / `Notification` | 保留事件名和空查询，直接返回 `{}`，不启动工作线程 |
 | `dialogue` | `"type": "dialogue"` | 写入一轮对话（写路径） |
 | `backfill` | `"type": "backfill"` | 注入回执：哪些召回记忆真被用上 |
 | `retrieval_veto` | `"type": "retrieval_veto"` | 否决作废：这一轮被宿主否决，作废其检索事件（ADR-0084） |

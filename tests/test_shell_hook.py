@@ -541,10 +541,100 @@ def test_handle_one_uses_frame_event_name(monkeypatch):
 
 
 @pytest.mark.filterwarnings("error::pytest.PytestUnhandledThreadExceptionWarning")
-def test_handle_one_does_not_inject_on_stop(monkeypatch):
-    """Stop/End 一类事件不得注入兜底画像——没带 prompt 的帧会被当成空查询。"""
+@pytest.mark.parametrize("host", ["claude-code", "codex", None, "hermes", "future-host"])
+@pytest.mark.parametrize(
+    "event", ["Stop", "SessionEnd", "PreCompact", "SubagentStop", "Notification"]
+)
+@pytest.mark.parametrize("query_fields", [{}, {"prompt": "部署怎么做"}], ids=["no-query", "prompt"])
+def test_handle_one_does_not_inject_on_stop(monkeypatch, host, event, query_fields):
+    """生命周期空操作不构建上下文、不启动线程；调用记录全部由主测试线程断言。"""
     mod = _load_hook(monkeypatch, timeout=5.0)
-    monkeypatch.setenv("LANTAI_HOST", "claude-code")
-    monkeypatch.setattr(mod, "build_context", lambda q, s: pytest.fail("Stop 事件不该跑检索"))
-    out = mod._handle_one(json.dumps({"hook_event_name": "Stop", "last_assistant_message": "x"}))
+    if host is None:
+        monkeypatch.delenv("LANTAI_HOST", raising=False)
+    else:
+        monkeypatch.setenv("LANTAI_HOST", host)
+    lock = threading.Lock()
+    calls = []
+    timeout_calls = []
+    started_threads = []
+    real_run_with_timeout = mod._run_with_timeout
+    real_thread_start = threading.Thread.start
+
+    def record_build_context(query, session_id):
+        with lock:
+            calls.append((query, session_id))
+        return {}
+
+    def record_run_with_timeout(func, *args, **kwargs):
+        with lock:
+            timeout_calls.append(func)
+        return real_run_with_timeout(func, *args, **kwargs)
+
+    def record_thread_start(thread, *args, **kwargs):
+        with lock:
+            started_threads.append(thread)
+        return real_thread_start(thread, *args, **kwargs)
+
+    monkeypatch.setattr(mod, "build_context", record_build_context)
+    monkeypatch.setattr(mod, "_run_with_timeout", record_run_with_timeout)
+    monkeypatch.setattr(threading.Thread, "start", record_thread_start)
+    out = mod._handle_one(
+        json.dumps({"hook_event_name": event, "last_assistant_message": "x", **query_fields})
+    )
+
+    with lock:
+        assert calls == []
+        assert timeout_calls == []
+        assert started_threads == []
     assert out == {}
+
+
+@pytest.mark.filterwarnings("error::pytest.PytestUnhandledThreadExceptionWarning")
+@pytest.mark.parametrize("host", ["claude-code", "codex", None, "hermes", "future-host"])
+@pytest.mark.parametrize("event", ["UserPromptSubmit", None], ids=["prompt-event", "default-query"])
+@pytest.mark.parametrize("serve", [False, True], ids=["single", "serve"])
+def test_main_query_builds_context_and_preserves_stdout(monkeypatch, capsys, host, event, serve):
+    """正常查询仍经真实线程、响应适配与 JSON 渲染，单次和常驻协议均保持不变。"""
+    mod = _load_hook(monkeypatch, timeout=5.0)
+    if host is None:
+        monkeypatch.delenv("LANTAI_HOST", raising=False)
+    else:
+        monkeypatch.setenv("LANTAI_HOST", host)
+    lock = threading.Lock()
+    calls = []
+    result = {
+        "context": "兰台记忆",
+        "event_id": "rev_1",
+        "request_id": "req_1",
+        "evidence": [{"id": "mem_1", "score": 0.9}],
+    }
+
+    def record_build_context(query, session_id):
+        with lock:
+            calls.append((query, session_id))
+        return result
+
+    monkeypatch.setattr(mod, "build_context", record_build_context)
+    monkeypatch.setattr(mod, "_prewarm", lambda: None)
+    payload = {"prompt" if event else "query": "部署怎么做", "session_id": "sess_query"}
+    if event:
+        payload["hook_event_name"] = event
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload) + "\n"))
+    monkeypatch.setattr("sys.argv", ["shell_hook.py"] + (["--serve"] if serve else []))
+
+    mod.main()
+
+    with lock:
+        assert calls == [("部署怎么做", "sess_query")]
+    expected = result
+    if host in ("claude-code", "codex"):
+        expected = {
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": "兰台记忆",
+            },
+            "event_id": "rev_1",
+            "request_id": "req_1",
+            "evidence": [{"id": "mem_1", "score": 0.9}],
+        }
+    assert capsys.readouterr().out == json.dumps(expected, ensure_ascii=False) + "\n"

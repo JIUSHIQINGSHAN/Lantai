@@ -24,13 +24,18 @@ from lantai.core.text import normalize_session_id
 # 含控制字符一律置空，让调用方回落到宿主默认值，绝不因为一个坏标签拒绝整帧。
 _HOOK_EVENT_MAX_CHARS = 64
 
-# 动作集合：前四个按 `type` 字段精确匹配；无匹配时回落 query（现状语义）。
+# 控制动作按 `type` 精确匹配；其余先按生命周期事件分类，再回落 query。
+ACTION_NOOP = "noop"
 ACTION_QUERY = "query"
 ACTION_DIALOGUE = "dialogue"
 ACTION_BACKFILL = "backfill"
 ACTION_VETO = "retrieval_veto"
 ACTION_CHECKPOINT = "checkpoint"
 ACTION_CHECKPOINT_WRITE = "checkpoint_write"
+
+_NOOP_EVENTS: frozenset[str] = frozenset(
+    {"Stop", "SessionEnd", "PreCompact", "SubagentStop", "Notification"}
+)
 
 
 @dataclass(frozen=True)
@@ -207,8 +212,8 @@ def parse_host_request(raw: str) -> HostRequest | None:
             action=ACTION_CHECKPOINT_WRITE, session_id=session_id, blocks=blocks, event=event
         )
 
-    # 回落 query：无 type 或 type 未匹配（现状语义）。字段按 falsy 回退，
-    # 非字符串（如 123）视为无效帧而非交由下游抛错。
+    # 非控制帧：取查询串供 SessionStart 判定，普通帧再回落 query。字段按 falsy
+    # 回退，非字符串（如 123）视为无效帧而非交由下游抛错。
     # 顶层三字段都缺时，再认 Hermes shell hook 的原生线格式（extra.user_message）。
     query = (
         data.get("query")
@@ -225,6 +230,8 @@ def parse_host_request(raw: str) -> HostRequest | None:
     # 其余情况（Hermes 不带事件名、手工帧自带 query）行为不变。
     if event == "SessionStart" and not (isinstance(query, str) and query.strip()):
         return HostRequest(action=ACTION_CHECKPOINT, event=event)
+    if event in _NOOP_EVENTS:
+        return HostRequest(action=ACTION_NOOP, event=event)
     if not isinstance(query, str):
         return None
     return HostRequest(
