@@ -59,6 +59,14 @@ def route_secret_hits(result: dict, secret_hits: list[str]) -> dict:
     candidate_id = result.get("candidate_id")
     if not candidate_id:
         return result
+    candidate = result.get("_candidate")
+    session = result.get("_session")
+    if candidate is not None and session is not None:
+        from lantai.services.candidate_service import enqueue_rejected_in_session
+
+        enqueue_rejected_in_session(session, candidate, event_ids=result.get("_event_ids"))
+        result["status"] = candidate.status
+        return result
     from lantai.services.candidate_service import enqueue_rejected
 
     enqueue_rejected(candidate_id)

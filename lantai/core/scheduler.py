@@ -318,6 +318,16 @@ def start_scheduler():
         id="ingest",
         replace_existing=True,
     )
+    if settings.FEATURE_CONVERSATION_CAPTURE:
+        from lantai.workers.ingest_worker import run_conversation_ingest_once
+
+        _scheduler.add_job(
+            run_conversation_ingest_once,
+            "interval",
+            seconds=2,
+            id="conversation_ingest",
+            replace_existing=True,
+        )
     _scheduler.add_job(
         run_evolve_once,
         "interval",

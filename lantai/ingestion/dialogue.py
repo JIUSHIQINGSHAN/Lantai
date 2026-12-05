@@ -13,10 +13,11 @@ import contextlib
 import hashlib
 import logging
 import re
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 
 from sqlalchemy.exc import OperationalError
-from sqlmodel import select
+from sqlmodel import Session, select
 
 from lantai.core.attribution import Attribution, resolve_attribution
 from lantai.core.ids import new_id
@@ -40,7 +41,6 @@ from lantai.observability.ingest_events import (
 )
 from lantai.parsing.extractor import extract_candidate
 from lantai.parsing.fastpath import fastpath_check
-from lantai.services.candidate_service import enqueue_rejected
 from lantai.storage import db
 
 logger = logging.getLogger("lantai.ingestion")
@@ -216,162 +216,83 @@ def _ingest_dialogue(
     status：fastpath（直通）/ new（待 evolve gate 分层）/
     pending_review（低置信度 / 提取失败兜底；闲聊直接 rejected）
     """
-    # 票 43：通道开关先于输入校验——关掉的通道对任何输入一律拒绝
+    prepared = prepare_dialogue(
+        text,
+        source=source,
+        created_at=created_at,
+        session_id=session_id,
+        turn=turn,
+    )
+    with db.get_session() as session:
+        result = persist_prepared_dialogue(
+            session,
+            prepared,
+            user_id=user_id,
+            source=source,
+            session_id=session_id,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            federation_id=federation_id,
+            ingest_event_ids=ingest_event_ids,
+        )
+        session.commit()
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedDialogue:
+    text: str
+    created_at: datetime | None
+    lane: str
+    fp_data: dict | None
+    initial_status: str
+    secret_hits: list[str]
+    origin_extra: dict
+
+
+def prepare_dialogue(
+    text: str,
+    *,
+    source: str = "dialogue",
+    created_at=None,
+    session_id: str = "",
+    turn: int | None = None,
+    prompt_overrides: dict[str, str] | None = None,
+) -> PreparedDialogue:
+    """Run all non-database dialogue gates and extraction before persistence."""
     assert_dialogue_enabled()
     text = (text or "").strip()
     if not text:
         raise ValueError("empty dialogue text")
     if len(text) > 50000:
         raise ValueError("dialogue text too long (max 50000)")
-    # 獬豸（票据 .scratch/xiezhi-injection-guard/01）：写入侧注入检测，命中
-    # 整条拒——检测在 fastpath 之前，「记住：<注入>」不因白名单直通而漏闸
     from lantai.security.injection_guard import assert_no_prompt_injection
 
     assert_no_prompt_injection(text)
-
     from lantai.security.secret_guard import detect_secret_shapes
 
     secret_hits = detect_secret_shapes(text)
+    fp_data = fastpath_check(text)
+    if fp_data:
+        lane, initial_status = fp_data["lane"], "fastpath"
+    elif _is_chitchat(text):
+        lane, initial_status = "general", "rejected"
+    else:
+        fp_data = extract_candidate(text[:40], text, prompt_overrides=prompt_overrides)
+        lane, initial_status = _guess_lane(text), "new"
 
-    # 1) fastpath 白名单直通——绕过 LLM 提取
-    fp = fastpath_check(text)
-    if fp:
-        result = _create_candidate(
-            text,
-            lane=fp["lane"],
-            fp_data=fp,
-            status="fastpath",
-            user_id=user_id,
-            source=source,
-            created_at=created_at,
-            session_id=session_id,
-            turn=turn,
-            ingest_event_ids=ingest_event_ids,
-            tenant_id=tenant_id,
-            agent_id=agent_id,
-            federation_id=federation_id,
-        )
-        return _secret_guard_route(result, secret_hits)
-
-    # 2) 闲聊 → 直接 rejected（沙汰，ADR-0026），不进待审队列
-    if _is_chitchat(text):
-        return _create_candidate(
-            text,
-            lane="general",
-            fp_data=None,
-            status="rejected",
-            user_id=user_id,
-            source=source,
-            created_at=created_at,
-            session_id=session_id,
-            turn=turn,
-            ingest_event_ids=ingest_event_ids,
-            tenant_id=tenant_id,
-            agent_id=agent_id,
-            federation_id=federation_id,
-        )
-
-    # 3) LLM 提取（extract_candidate 自带降级 fallback）→ 走现有 gate 分层
-    data = extract_candidate(text[:40], text)
-    lane = _guess_lane(text)
-    result = _create_candidate(
-        text,
-        lane=lane,
-        fp_data=data,
-        status="new",
-        user_id=user_id,
-        source=source,
-        created_at=created_at,
-        session_id=session_id,
-        turn=turn,
-        ingest_event_ids=ingest_event_ids,
-        tenant_id=tenant_id,
-        agent_id=agent_id,
-        federation_id=federation_id,
-    )
-    # 密钥三态路由单一真源（X-06，票 17-4）：调用方不复制 mode 判据——
-    # off 由 detect_secret_shapes 内部处理（恒空），shadow/enforce 由
-    # route_secret_hits 内部处理；此处无条件委托（与 fastpath 臂同口径）。
-    result = _secret_guard_route(result, secret_hits)
-    if result["status"] == "pending_review":
-        return result
-    if data["extractor_confidence"] < settings.DIALOGUE_MIN_EXTRACTOR_CONF:
-        if data["extractor_confidence"] < settings.CANDIDATE_MIN_CONFIDENCE:
-            # 沙汰：低于地板信噪门 → 直接 rejected（ADR-0026）
-            from lantai.models.tables import MemoryCandidate
-
-            with db.get_session() as s:
-                c = s.get(MemoryCandidate, result["candidate_id"])
-                if c:
-                    c.status = "rejected"
-                    s.add(c)
-                    record_ingest_outcome(
-                        s, candidate_id=c.id, outcome="rejected", reason_code="candidate_rejected"
-                    )
-                    s.commit()
-            result["status"] = "rejected"
-        else:
-            # 低置信度 / 提取失败兜底 → 待审队列（不丢数据，交用户裁决）
-            enqueue_rejected(result["candidate_id"])
-            result["status"] = "pending_review"
-    return result
-
-
-def _secret_guard_route(result: dict, secret_hits: list[str]) -> dict:
-    """薄壳：路由逻辑单一真源在 `secret_guard.route_secret_hits`（X-06 下沉）。"""
-    from lantai.security.secret_guard import route_secret_hits
-
-    return route_secret_hits(result, secret_hits)
-
-
-def _create_candidate(
-    text: str,
-    *,
-    lane: str,
-    fp_data: dict | None,
-    status: str,
-    user_id: str,
-    source: str,
-    created_at=None,
-    session_id: str = "",
-    turn: int | None = None,
-    ingest_event_ids: list[str] | None = None,
-    tenant_id: str | None = None,
-    agent_id: str | None = None,
-    federation_id: str | None = None,
-) -> dict:
-    """建 rawdocument（content_hash 去重复用）→ memorycandidate。
-
-    created_at 非空（冷启动导入）：doc.fetched_at / cand.created_at 用原始
-    时间戳，provenance.prompt = dialogue-session-import（演化链据此继承）。
-
-    session_id / turn 非空：cand.session_id 落列 + provenance.origin_*
-    落 dict，随 proposal → MemoryItem 全链继承（票据 01）。
-    """
     created_at = ensure_aware(created_at)
-    h = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    provenance_prompt = {
-        "fastpath": PROVENANCE_PROMPT_DIALOGUE_FASTPATH,
-        "pending_review": PROVENANCE_PROMPT_DIALOGUE_CHITCHAT,
-        "rejected": PROVENANCE_PROMPT_DIALOGUE_CHITCHAT,
-    }.get(status, PROVENANCE_PROMPT_EXTRACT)
-    if created_at is not None:
-        provenance_prompt = PROVENANCE_PROMPT_DIALOGUE_IMPORT
     origin_extra: dict = {}
-    # 更漏（ADR-0048/票 08）：显式事件时间提取尝试——确定性格式命中才写 provenance，
-    # 失败不猜（宁 miss 不脏写），U3 标注面：event_time_extract_failed 如实记录
     try:
         from lantai.core.time_precision import extract_explicit_event_time
 
-        et, etp = extract_explicit_event_time(text)
-        if et is not None:
-            origin_extra["event_time"] = iso_utc(et)
-            origin_extra["event_time_precision"] = etp
+        event_time, precision = extract_explicit_event_time(text)
+        if event_time is not None:
+            origin_extra["event_time"] = iso_utc(event_time)
+            origin_extra["event_time_precision"] = precision
         else:
             origin_extra["event_time_extract_failed"] = True
     except Exception:
-        # 票 17-5：提取器异常不再静默吞——异常同属「尝试失败」，按上方设计
-        # 意图如实留痕（日志）+ 落失败标记（U3 标注面），宁 miss 不脏写不变
         origin_extra["event_time_extract_failed"] = True
         logger.warning("event_time 提取异常（dialogue），已标记 failed", exc_info=True)
     if (session_id or "").strip():
@@ -380,63 +301,135 @@ def _create_candidate(
         origin_extra["origin_turn"] = int(turn)
     if origin_extra:
         origin_extra["origin_source"] = source
-    with db.get_session() as s:
-        doc = s.exec(select(RawDocument).where(RawDocument.content_hash == h)).first()
-        if not doc:
-            doc_kwargs = dict(
-                id=new_id("doc"),
-                source_type="dialogue",
-                source_id=source,
-                url="",
-                title=text[:40],
-                content=text,
-                content_hash=h,
-                meta={"user_id": user_id, "source": source},
-            )
-            if created_at is not None:
-                doc_kwargs["fetched_at"] = created_at
-            doc = RawDocument(**doc_kwargs)
-            s.add(doc)
-            s.flush()
+    return PreparedDialogue(
+        text=text,
+        created_at=created_at,
+        lane=lane,
+        fp_data=fp_data,
+        initial_status=initial_status,
+        secret_hits=secret_hits,
+        origin_extra=origin_extra,
+    )
 
-        cand_kwargs = dict(
-            id=new_id("cand"),
-            user_id=user_id or "default",
-            tenant_id=tenant_id,
-            federation_id=federation_id,
-            agent_id=agent_id,
-            session_id=(session_id or "").strip() or None,
-            document_id=doc.id,
-            topic=fp_data.get("topic") if fp_data else [],
-            summary=(fp_data.get("summary") if fp_data else None)
-            or truncate_codepoints(text, 400, "..."),  # 票 49：被截可见
-            claims=fp_data.get("claims", []) if fp_data else [],
-            methods=fp_data.get("methods", []) if fp_data else [],
-            constraints=fp_data.get("constraints", []) if fp_data else [],
-            actions=fp_data.get("actions", []) if fp_data else [],
-            extractor_confidence=(fp_data.get("extractor_confidence", 0.0) if fp_data else 0.0),
-            provenance=make_provenance(provenance_prompt, extra=origin_extra or None),
-            lane=lane,
-            status=status,
-        )
-        if created_at is not None:
-            cand_kwargs["created_at"] = created_at
-        cand = MemoryCandidate(**cand_kwargs)
-        if status == "pending_review":
-            cand.review_due_at = utcnow() + timedelta(days=settings.CANDIDATE_TTL_DAYS)
-        s.add(cand)
-        record_ingest_outcome(
-            s,
-            event_ids=ingest_event_ids,
-            candidate_id=cand.id,
-            outcome=candidate_outcome(cand.status),
-        )
-        s.commit()
-        s.refresh(cand)
-        return {
-            "ingested": True,
-            "candidate_id": cand.id,
-            "fastpath": status == "fastpath",
-            "lane": lane,
-            "status": cand.status,
+
+def persist_prepared_dialogue(
+    session: Session,
+    prepared: PreparedDialogue,
+    *,
+    user_id: str = "default",
+    source: str = "dialogue",
+    session_id: str = "",
+    tenant_id: str | None = None,
+    agent_id: str | None = None,
+    federation_id: str | None = None,
+    ingest_event_ids: list[str] | None = None,
+    provenance_extra: dict | None = None,
+) -> dict:
+    """Persist one prepared dialogue using only the caller-owned session."""
+    status = prepared.initial_status
+    reason_code = None
+
+    text = prepared.text
+    content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    doc = session.exec(select(RawDocument).where(RawDocument.content_hash == content_hash)).first()
+    if doc is None:
+        doc_kwargs = {
+            "id": new_id("doc"),
+            "source_type": "dialogue",
+            "source_id": source,
+            "url": "",
+            "title": text[:40],
+            "content": text,
+            "content_hash": content_hash,
+            "meta": {"user_id": user_id, "source": source},
         }
+        if prepared.created_at is not None:
+            doc_kwargs["fetched_at"] = prepared.created_at
+        doc = RawDocument(**doc_kwargs)
+        session.add(doc)
+        session.flush()
+
+    provenance_prompt = {
+        "fastpath": PROVENANCE_PROMPT_DIALOGUE_FASTPATH,
+        "rejected": PROVENANCE_PROMPT_DIALOGUE_CHITCHAT,
+    }.get(prepared.initial_status, PROVENANCE_PROMPT_EXTRACT)
+    if prepared.created_at is not None:
+        provenance_prompt = PROVENANCE_PROMPT_DIALOGUE_IMPORT
+    origin_extra = {**prepared.origin_extra, **(provenance_extra or {})}
+    if (session_id or "").strip():
+        origin_extra.setdefault("origin_session_id", session_id.strip())
+    if origin_extra:
+        origin_extra.setdefault("origin_source", source)
+    candidate = MemoryCandidate(
+        id=new_id("cand"),
+        user_id=user_id or "default",
+        tenant_id=tenant_id,
+        federation_id=federation_id,
+        agent_id=agent_id,
+        session_id=(session_id or "").strip() or None,
+        document_id=doc.id,
+        topic=prepared.fp_data.get("topic", []) if prepared.fp_data else [],
+        summary=(prepared.fp_data.get("summary") if prepared.fp_data else None)
+        or truncate_codepoints(text, 400, "..."),
+        claims=prepared.fp_data.get("claims", []) if prepared.fp_data else [],
+        methods=prepared.fp_data.get("methods", []) if prepared.fp_data else [],
+        constraints=prepared.fp_data.get("constraints", []) if prepared.fp_data else [],
+        actions=prepared.fp_data.get("actions", []) if prepared.fp_data else [],
+        extractor_confidence=(
+            prepared.fp_data.get("extractor_confidence", 0.0) if prepared.fp_data else 0.0
+        ),
+        provenance=make_provenance(provenance_prompt, extra=origin_extra or None),
+        lane=prepared.lane,
+        status=status,
+    )
+    if prepared.created_at is not None:
+        candidate.created_at = prepared.created_at
+    session.add(candidate)
+    secret_routed = False
+    if prepared.initial_status in ("new", "fastpath"):
+        routed = _secret_guard_route(
+            {
+                "candidate_id": candidate.id,
+                "status": candidate.status,
+                "_candidate": candidate,
+                "_session": session,
+                "_event_ids": ingest_event_ids,
+            },
+            prepared.secret_hits,
+        )
+        status = routed["status"]
+        secret_routed = status == "pending_review"
+
+    if not secret_routed and prepared.initial_status == "new":
+        confidence = prepared.fp_data["extractor_confidence"]
+        if confidence < settings.DIALOGUE_MIN_EXTRACTOR_CONF:
+            if confidence < settings.CANDIDATE_MIN_CONFIDENCE:
+                status, reason_code = "rejected", "candidate_rejected"
+            else:
+                status, reason_code = "pending_review", "candidate_pending"
+    candidate.status = status
+    if status == "pending_review" and not secret_routed:
+        candidate.review_due_at = utcnow() + timedelta(days=settings.CANDIDATE_TTL_DAYS)
+    session.add(candidate)
+    if not secret_routed:
+        record_ingest_outcome(
+            session,
+            event_ids=ingest_event_ids,
+            candidate_id=candidate.id,
+            outcome=candidate_outcome(candidate.status),
+            reason_code=reason_code,
+        )
+    return {
+        "ingested": True,
+        "candidate_id": candidate.id,
+        "fastpath": prepared.initial_status == "fastpath",
+        "lane": prepared.lane,
+        "status": candidate.status,
+    }
+
+
+def _secret_guard_route(result: dict, secret_hits: list[str]) -> dict:
+    """Keep dialogue on the shared secret-guard router without leaving its session."""
+    from lantai.security.secret_guard import route_secret_hits
+
+    return route_secret_hits(result, secret_hits)

@@ -706,7 +706,14 @@ def add_memory_async(
         )
         return {
             "status": "synced",
-            "job_id": buffer.job_id(user_id, req.lane, req.content, req.session_id),
+            "job_id": buffer.job_id(
+                user_id,
+                req.lane,
+                req.content,
+                req.session_id,
+                tenant_id=tenant_id,
+                agent_id=getattr(principal, "agent_id", None),
+            ),
             **result,
         }
 

@@ -422,10 +422,12 @@ def test_a_new_process_recovers_the_message_and_job_without_model_io(tmp_path: P
     env = {name: os.environ[name] for name in ("SystemRoot", "PATH") if name in os.environ}
     env.update(TEMP=str(tmp_path), TMP=str(tmp_path))
     path = tmp_path / "restart.sqlite"
+    workspace = Path(__file__).resolve().parents[1]
+    isolated_child = f"import sys; sys.path.insert(0, {str(workspace)!r})\n" + _CHILD
 
     def child(phase: str, value: str) -> dict:
         result = subprocess.run(
-            [sys.executable, "-I", "-c", _CHILD, str(path), phase, value],
+            [sys.executable, "-I", "-c", isolated_child, str(path), phase, value],
             cwd=tmp_path,
             env=env,
             capture_output=True,

@@ -24,15 +24,28 @@ def enqueue_rejected(candidate_id: str) -> None:
     """
     with db.get_session() as s:
         c = s.get(MemoryCandidate, candidate_id)
-        if not c or c.status in ("pending_review", "rejected", "gated"):
+        if not enqueue_rejected_in_session(s, c):
             return
-        c.status = "pending_review"
-        c.review_due_at = utcnow() + timedelta(days=settings.CANDIDATE_TTL_DAYS)
-        s.add(c)
-        record_ingest_outcome(
-            s, candidate_id=c.id, outcome="pending", reason_code="candidate_pending"
-        )
         s.commit()
+
+
+def enqueue_rejected_in_session(
+    session, candidate: MemoryCandidate | None, *, event_ids: list[str] | None = None
+) -> bool:
+    """Move one candidate to pending review without leaving the caller's transaction."""
+    if not candidate or candidate.status in ("pending_review", "rejected", "gated"):
+        return False
+    candidate.status = "pending_review"
+    candidate.review_due_at = utcnow() + timedelta(days=settings.CANDIDATE_TTL_DAYS)
+    session.add(candidate)
+    record_ingest_outcome(
+        session,
+        event_ids=event_ids,
+        candidate_id=candidate.id,
+        outcome="pending",
+        reason_code="candidate_pending",
+    )
+    return True
 
 
 def _viewer_of(principal) -> str:

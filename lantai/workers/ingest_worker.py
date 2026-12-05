@@ -34,6 +34,18 @@ def run_ingest_once():
         _INGEST_LOCK.release()
 
 
+def run_conversation_ingest_once(*, engine=None, max_jobs: int = 100):
+    """Consume a bounded batch of durable conversation jobs."""
+    if not settings.FEATURE_CONVERSATION_CAPTURE:
+        return []
+    from lantai.services.conversation_consumer import drain_conversation_jobs
+
+    results = drain_conversation_jobs(engine=engine, max_jobs=max_jobs)
+    if engine is None:
+        scheduler_mod.record_run("conversation_ingest")
+    return results
+
+
 def _run_ingest_once_locked():
     with db.get_session() as s:
         sources = s.exec(select(Source).where(Source.enabled)).all()

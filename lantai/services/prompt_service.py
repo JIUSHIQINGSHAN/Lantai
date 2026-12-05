@@ -27,21 +27,25 @@ def _prompt_scope(principal):
     return (PromptTemplate.user_id == viewer) | (PromptTemplate.user_id.is_(None))
 
 
-def get_prompt(prompt_id: str, default: str, principal=None) -> str:
+def get_prompt(prompt_id: str, default: str, principal=None, *, session=None) -> str:
     """取模板正文；库里没有则回落默认值。
 
     scope 加在主查询上：按 id 直取这条路径最险——知道 id 就能读到
     别人的模板，不猜 newest。
     """
-    with db.get_session() as session:
+
+    def read(active_session) -> str:
         q = select(PromptTemplate).where(PromptTemplate.id == prompt_id)
         scope = _prompt_scope(principal)
         if scope is not None:
             q = q.where(scope)
-        prompt = session.exec(q).first()
-        if prompt:
-            return prompt.template
-        return default
+        prompt = active_session.exec(q).first()
+        return prompt.template if prompt else default
+
+    if session is not None:
+        return read(session)
+    with db.get_session() as active_session:
+        return read(active_session)
 
 
 def update_prompt(prompt_id: str, template: str, description: str = "", principal=None) -> dict:
