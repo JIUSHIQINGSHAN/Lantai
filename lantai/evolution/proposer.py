@@ -204,7 +204,14 @@ def propose_from_candidate(
             proposal_type=ptype,
             target_memory_id=target_id or None,
             candidate_id=candidate_id,
-            evidence_ids=[cand.document_id],
+            evidence_ids=(
+                list(dict.fromkeys(cand.provenance["source_ids"]))
+                if isinstance(cand.provenance, dict)
+                and isinstance(cand.provenance.get("source_ids"), list)
+                and all(isinstance(item, str) for item in cand.provenance["source_ids"])
+                and cand.provenance["source_ids"]
+                else [cand.document_id]
+            ),
             # 来源链继承（v022 票据 01）：出身随候选显式流动，不靠隐式通道
             user_id=getattr(cand, "user_id", None),
             tenant_id=getattr(cand, "tenant_id", None),

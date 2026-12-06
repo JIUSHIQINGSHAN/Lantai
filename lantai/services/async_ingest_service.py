@@ -251,6 +251,8 @@ def submit_async_dialogue(
         "ingest_event_id": ingest_event_id,
         "status": "queued",
         "user_id": user_id,
+        "tenant_id": tenant_id or None,
+        "agent_id": agent_id,
         "source": source,
         "session_id": effective_session_id or None,
         "request_session_id": context.get("request_session_id"),
@@ -317,6 +319,11 @@ def get_task_status(task_id: str, principal=None) -> dict:
         # 让升级前入队的任务永远查不到状态。
         if owner and owner != viewer_of(principal):
             return {"task_id": tid, "status": "not_found", "error": "任务不存在"}
+        for dimension in ("tenant_id", "agent_id"):
+            if dimension in task and (task.get(dimension) or None) != (
+                getattr(principal, dimension, None) or None
+            ):
+                return {"task_id": tid, "status": "not_found", "error": "任务不存在"}
     return task
 
 

@@ -169,3 +169,46 @@ class TestAsyncIngestEndpointsAndMCP:
 
             res3 = handle_dialogue_task_status({"task_id": task_id})
             assert res3["status"] == "completed"
+
+
+def test_task_status_checks_recorded_tenant_and_agent(monkeypatch, param_env):
+    from lantai.core.auth import Principal
+    from lantai.services import async_ingest_service as service
+
+    service.clear_tasks()
+
+    class ImmediateExecutor:
+        def submit(self, fn, *args, **kwargs):
+            fn(*args, **kwargs)
+
+    monkeypatch.setattr(service, "claim", lambda *_args, **_kwargs: {"action": "claimed"})
+    monkeypatch.setattr(service, "settle", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(service, "_start_ingest_event_selfheal", lambda **_kwargs: "event-scope")
+    monkeypatch.setattr(service, "_EXECUTOR", ImmediateExecutor())
+    monkeypatch.setattr(
+        "lantai.ingestion.dialogue.ingest_dialogue", lambda **_kwargs: {"status": "candidate"}
+    )
+
+    submitted = service.submit_async_dialogue(
+        "记住：任务状态必须受完整身份范围保护",
+        user_id="scope-user",
+        tenant_id="scope-tenant",
+        agent_id="scope-agent",
+    )
+    owner = Principal(user_id="scope-user", tenant_id="scope-tenant", agent_id="scope-agent")
+    assert service.get_task_status(submitted["task_id"], owner)["status"] == "completed"
+    assert (
+        service.get_task_status(
+            submitted["task_id"],
+            Principal(user_id="scope-user", tenant_id="other-tenant", agent_id="scope-agent"),
+        )["status"]
+        == "not_found"
+    )
+    assert (
+        service.get_task_status(
+            submitted["task_id"],
+            Principal(user_id="scope-user", tenant_id="scope-tenant", agent_id="other-agent"),
+        )["status"]
+        == "not_found"
+    )
+    service.clear_tasks()

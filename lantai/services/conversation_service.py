@@ -1,13 +1,13 @@
 """Store explicitly captured messages and their pending work in SQLite."""
 
 import logging
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from re import compile as compile_pattern
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 from sqlalchemy import Engine, and_, case, or_, update
@@ -354,6 +354,40 @@ class MessageStore:
     ) -> dict | None:
         """Atomically claim the oldest available job or recover an expired lease."""
         scope = _Scope.from_principal(principal)
+        return self._claim_eligible(
+            scope, lease_seconds=lease_seconds, now=now, include_scope=False
+        )
+
+    def claim_with_lease(
+        self,
+        principal: ConversationPrincipal | None,
+        *,
+        lease_seconds: int = 60,
+        now: datetime | None = None,
+    ) -> dict | None:
+        """Claim one job in the principal's exact user/tenant/agent scope."""
+        scope = _Scope.from_principal(principal)
+        return self._claim_eligible(
+            scope, lease_seconds=lease_seconds, now=now, include_scope=False
+        )
+
+    def claim_next_with_lease(
+        self,
+        *,
+        lease_seconds: int = 60,
+        now: datetime | None = None,
+    ) -> dict | None:
+        """Claim the oldest eligible stored message across all scopes."""
+        return self._claim_eligible(None, lease_seconds=lease_seconds, now=now, include_scope=True)
+
+    def _claim_eligible(
+        self,
+        scope: _Scope | None,
+        *,
+        lease_seconds: int,
+        now: datetime | None,
+        include_scope: bool,
+    ) -> dict | None:
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 3600:
             raise ValueError("Conversation lease must be between 1 and 3600 seconds")
         token = uuid4().hex
@@ -361,7 +395,13 @@ class MessageStore:
         with self._session(write_lock="EXCLUSIVE") as session:
             current = _now(now).timestamp()
             lease_until = current + lease_seconds
-            still_stored = ConversationJob.message_id.in_(scope.active_message_ids())
+            active_messages = select(ConversationMessage.id).where(
+                ConversationMessage.status == "stored"
+            )
+            scope_conditions = scope.conditions() if scope is not None else ()
+            if scope is not None:
+                active_messages = scope.active_message_ids()
+            still_stored = ConversationJob.message_id.in_(active_messages)
             expired = and_(
                 ConversationJob.status == "processing", ConversationJob.lease_until <= current
             )
@@ -375,21 +415,30 @@ class MessageStore:
                     expired,
                 ),
             )
-            first = (
-                select(ConversationJob.id)
-                .where(*eligible)
-                .order_by(ConversationJob.created_at, ConversationJob.id)
-                .limit(1)
-                .scalar_subquery()
-            )
             session.execute(
                 update(ConversationJob)
                 .where(still_stored, expired, ConversationJob.attempts >= _MAX_ATTEMPTS)
                 .values(status="held", token=None, lease_until=None, reason_code="attempt_limit")
             )
+            candidate = session.exec(
+                select(
+                    ConversationJob.id,
+                    ConversationJob.message_id,
+                    ConversationMessage.user_id,
+                    ConversationMessage.tenant_id,
+                    ConversationMessage.agent_id,
+                )
+                .join(ConversationMessage, ConversationMessage.id == ConversationJob.message_id)
+                .where(*eligible, *scope_conditions)
+                .order_by(ConversationJob.created_at, ConversationJob.id)
+                .limit(1)
+            ).one_or_none()
+            if candidate is None:
+                session.commit()
+                return None
             claimed = session.execute(
                 update(ConversationJob)
-                .where(ConversationJob.id == first, *eligible)
+                .where(ConversationJob.id == candidate.id, *eligible)
                 .values(
                     status="processing",
                     attempts=ConversationJob.attempts + 1,
@@ -403,13 +452,20 @@ class MessageStore:
             if claimed is None:
                 return None
             job_id, message_id, attempts = claimed
-            return {
+            result = {
                 "job_id": job_id,
                 "message_id": message_id,
                 "token": token,
                 "attempts": attempts,
                 "lease_until": lease_until,
             }
+            if include_scope:
+                result.update(
+                    user_id=candidate.user_id,
+                    tenant_id=candidate.tenant_id,
+                    agent_id=candidate.agent_id,
+                )
+            return result
 
     def load_claim(
         self,
@@ -420,6 +476,17 @@ class MessageStore:
         now: datetime | None = None,
     ) -> dict | None:
         """Load the source only while its current lease and scope remain valid."""
+        return self.load_current_claim(principal, job_id, token, now=now)
+
+    def load_current_claim(
+        self,
+        principal: ConversationPrincipal | None,
+        job_id: str,
+        token: str,
+        *,
+        now: datetime | None = None,
+    ) -> dict | None:
+        """Load a stored source only for the active lease in the exact scope."""
         scope = _Scope.from_principal(principal)
         ident, claim_token = _label(job_id), _label(token)
         conditions = _claim_conditions(scope, ident, claim_token, _now(now).timestamp())
@@ -432,6 +499,47 @@ class MessageStore:
             if job.lease_until <= _now(now).timestamp():
                 return None
             return _message_view(message, job)
+
+    def complete_with_commit(
+        self,
+        principal: ConversationPrincipal | None,
+        job_id: str,
+        token: str,
+        *,
+        persist_fn: Callable[[Session], Any],
+        now: datetime | None = None,
+    ) -> tuple[bool, Any]:
+        """Complete a live job and persist its derived records in one transaction.
+
+        ``persist_fn`` must use the supplied session and must not commit it. If the
+        job was deleted, expired, or claimed by another worker, it is never called.
+        """
+        scope = _Scope.from_principal(principal)
+        ident, claim_token = _label(job_id), _label(token)
+        with self._session(write_lock="IMMEDIATE") as session:
+            current = _now(now).timestamp()
+            completed_id = session.execute(
+                update(ConversationJob)
+                .where(*_claim_conditions(scope, ident, claim_token, current))
+                .values(
+                    status="completed",
+                    available_at=0.0,
+                    token=None,
+                    lease_until=None,
+                    reason_code=None,
+                )
+                .returning(ConversationJob.id)
+            ).scalar_one_or_none()
+            if completed_id is None:
+                session.rollback()
+                return False, None
+            try:
+                result = persist_fn(session)
+                session.commit()
+            except Exception:
+                session.rollback()
+                raise
+            return True, result
 
     def finish(
         self,
