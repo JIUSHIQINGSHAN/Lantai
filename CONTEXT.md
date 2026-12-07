@@ -12,6 +12,8 @@ AI Agent 长期记忆管理系统——摄取、闸门、演化、检索、遗�
 |------|----------|------|
 | **兰台（Lantai）** | 项目主系统名；为 AI Agent 保存、检索、演化与安全遗忘长期记忆的档案库。 | 命名：汉代皇家档案馆「兰台」；设计：见 [ADR-0013](docs/adr/0013-naming-system.md) |
 | **会话原文记录**（conversation message，描述性术语） | 某次对话中实际出现的一条获准保存的发言；不同时间说出相同文字仍是不同记录，网络重试不算新增发言。 | 描述性术语，无新正式中文名；设计：[ADR-0091](docs/adr/0091-conversation-message-capture.md) |
+| **消息相对日期解析**（描述性术语） | 仅以有来源的原始消息时刻解释今天、明天等八个日期词；缺锚点或存在多个日期时保留原文，不猜日期。 | 无新正式中文名，不将研究提案代称转正；边界与验证见[一期说明](docs/memory-quality/message-time-environment-hints.md) |
+| **易变环境短提示**（描述性术语） | 提醒使用前核实环境状态，与消息相对日期说明共用每帧三条、240 字符的额外限额；提醒不改变记忆的选择或顺序。 | 无新正式中文名；边界与验证见[一期说明](docs/memory-quality/message-time-environment-hints.md) |
 | **持久处理作业**（conversation job，描述性术语） | 原文已可靠保存后等待处理的工作；进程重启后仍能找到，尚未处理不表示已经形成知识。 | 描述性术语，无新正式中文名；设计：[ADR-0091](docs/adr/0091-conversation-message-capture.md) |
 | **良史**（Liangshi，版本代号） | v0.69.0 发行版本代号；一笔记忆写入始于哪次会话、走到哪一步，皆如实留痕。 | 命名：《左传·宣公二年》称董狐为「古之良史」，「书法不隐」；设计：见 [ADR-0088](docs/adr/0088-ingest-attribution-and-stage-monitor.md) |
 | **悬镜**（Xuanjing，版本代号） | v0.70.0 发行版本代号；整合记忆星图、MCP 应用面板、多宿主入口与核心并发边界，让已保存记忆的关系和处置状态可见、可核验。沿用既有悬镜名称。 | 命名：既有悬镜宝镜意象，承 v0.33.0 同名版本；设计：见 [ADR-0013](docs/adr/0013-naming-system.md)、[ADR-0098](docs/adr/0098-tongpao-workspace-storage.md) 与 [MCP 客户端矩阵](docs/mcp-client-matrix.md) |

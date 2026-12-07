@@ -108,6 +108,7 @@ class CognitiveContext:
         取代扁平化的 Memory 列表。
         """
         sections = []
+        hint_by_line = {}
         for section_key, heading in _SECTION_HEADINGS.items():
             items = getattr(self, section_key)
             if not items:
@@ -209,7 +210,9 @@ class CognitiveContext:
                     # 樊篱（P0 票03）：记忆正文是数据不是指令
                     from lantai.llm.fence import wrap_as_data
 
-                    lines.append(f"- {wrap_as_data(str(content), item_id=item.get('id'))}{meta}")
+                    line = f"- {wrap_as_data(str(content), item_id=item.get('id'))}{meta}"
+                    lines.append(line)
+                    hint_by_line[line] = item.get("memory_hint", "")
                 else:
                     from lantai.llm.fence import wrap_as_data
 
@@ -824,7 +827,14 @@ class CognitiveContext:
         decl = fence_declaration()
         if decl:
             header += f"\n> {decl}\n"
-        return header + "\n\n".join(sections)
+        from lantai.core.memory_hints import append_memory_hints
+
+        prompt = header + "\n\n".join(sections)
+        if not hint_by_line:
+            return prompt
+        # Preserve full memory chunks, including embedded newlines, for hint binding.
+        chunks = re.split("(" + "|".join(map(re.escape, hint_by_line)) + ")", prompt)
+        return "".join(append_memory_hints(chunks, [hint_by_line.get(c, "") for c in chunks]))
 
 
 class CognitiveContextBuilder:
@@ -977,6 +987,10 @@ class CognitiveContextBuilder:
         memories_sorted = sorted(memories, key=_score, reverse=True)
 
         # 2. 按 role 分流到各切面，每切面最多 top_k 条
+        from lantai.core.memory_hints import render_memory_hint
+        from lantai.core.time import utcnow
+
+        hint_now = utcnow()
         for mem in memories_sorted:
             section_key = _ROLE_TO_SECTION.get(mem.role)
             if section_key is None:
@@ -1002,6 +1016,14 @@ class CognitiveContextBuilder:
             )
             if time_str:
                 record["event_time"] = time_str
+            hint = render_memory_hint(
+                mem,
+                now=hint_now,
+                granularity=settings.SHELL_HOOK_INJECT_DATE,
+                tz=settings.SHELL_HOOK_INJECT_TZ,
+            )
+            if hint:
+                record["memory_hint"] = hint
             if mem.role == CognitiveRole.PRINCIPLE and isinstance(mem.structure, dict):
                 scope = mem.structure.get("scope", {})
                 record["scope"] = scope.get("domain", "")

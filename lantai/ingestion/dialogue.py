@@ -281,12 +281,19 @@ def prepare_dialogue(
         fp_data = extract_candidate(text[:40], text, prompt_overrides=prompt_overrides)
         lane, initial_status = _guess_lane(text), "new"
 
+    # Keep the original aware timestamp separate from database normalization:
+    # a naive/default database time is not evidence of a message's local day.
+    message_time = created_at
     created_at = ensure_aware(created_at)
     origin_extra: dict = {}
     try:
-        from lantai.core.time_precision import extract_explicit_event_time
+        from lantai.core.time_precision import extract_message_event_time
 
-        event_time, precision = extract_explicit_event_time(text)
+        event_time, precision, relative = extract_message_event_time(
+            text, message_time=message_time, source=source
+        )
+        if relative:
+            origin_extra["relative_event_time"] = relative
         if event_time is not None:
             origin_extra["event_time"] = iso_utc(event_time)
             origin_extra["event_time_precision"] = precision
