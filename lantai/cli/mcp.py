@@ -33,6 +33,14 @@ from typing import Any
 from fastapi import HTTPException
 from pydantic import ValidationError
 
+from lantai.cli.mcp_protocol import (
+    CAPABILITIES_META_KEY,
+    LEGACY_PROTOCOL_VERSION,
+    complete_result,
+    discovery_result,
+    request_metadata,
+    validate_metadata,
+)
 from lantai.core.acl import validate_optional_namespace
 from lantai.core.attribution import (
     ATTRIBUTION_META_KEY,
@@ -55,7 +63,7 @@ from lantai.retrieval.hybrid import hybrid_search
 from lantai.services.evolution_service import record_feedback_entry
 from lantai.services.memory_service import add_memory
 
-PROTOCOL_VERSION = "2024-11-05"
+PROTOCOL_VERSION = LEGACY_PROTOCOL_VERSION
 
 # ── MCP 工具循环守卫（票据 .scratch/mcp-loop-guard/01，上游 f0.3++ LoopGuard 同款）──
 # 解决：宿主 LLM 陷「调同一工具→失败→下轮再调」死循环，每轮烧 token、同样的错。
@@ -4484,7 +4492,28 @@ def handle(msg: object, *, session: McpAppSession | None = None) -> dict | None:
             "id": mid,
             "error": {"code": -32600, "message": "invalid request: method must be a string"},
         }
+    if mid is None and method.startswith("notifications/"):
+        return None  # Notifications never receive responses, including invalid versions.
+    meta = request_metadata(msg.get("params"))
+    modern = meta is not None
+    if modern:
+        error = validate_metadata(meta)
+        if error is not None:
+            return {"jsonrpc": "2.0", "id": mid, "error": error}
+    supports_apps = (
+        client_supports_mcp_apps(meta[CAPABILITIES_META_KEY])
+        if modern
+        else session is not None and session.supports_mcp_apps
+    )
     active_tools = _get_active_tools()
+    if method == "server/discover":
+        return {"jsonrpc": "2.0", "id": mid, "result": discovery_result()}
+    if modern and method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "error": {"code": -32601, "message": "initialize is legacy-only"},
+        }
     if method == "initialize":
         params = msg.get("params")
         capabilities = params.get("capabilities") if isinstance(params, dict) else None
@@ -4499,31 +4528,38 @@ def handle(msg: object, *, session: McpAppSession | None = None) -> dict | None:
                 "serverInfo": {"name": "lantai", "version": "0.70.0"},
             },
         }
-    if mid is None and method.startswith("notifications/"):
-        return None  # 票 76：JSON-RPC 2.0 通知不得回帧；按前缀判别，不枚举通知名
     if method == "ping":
         return {"jsonrpc": "2.0", "id": mid, "result": {}}
     if method == "tools/list":
+        listed_tools = dict(sorted(active_tools.items())) if modern else active_tools
         return {
             "jsonrpc": "2.0",
             "id": mid,
-            "result": {
-                "tools": app_tools(
-                    active_tools,
-                    enabled=session is not None and session.supports_mcp_apps,
-                )
-            },
+            "result": complete_result(
+                {
+                    "tools": app_tools(
+                        listed_tools,
+                        enabled=supports_apps,
+                    )
+                },
+                modern=modern,
+                listing=True,
+            ),
         }
     if method == "resources/list":
         return {
             "jsonrpc": "2.0",
             "id": mid,
-            "result": {
-                "resources": app_resources(
-                    enabled=session is not None and session.supports_mcp_apps,
-                    active_tools=active_tools,
-                )
-            },
+            "result": complete_result(
+                {
+                    "resources": app_resources(
+                        enabled=supports_apps,
+                        active_tools=active_tools,
+                    )
+                },
+                modern=modern,
+                listing=True,
+            ),
         }
     if method == "resources/read":
         params = msg.get("params", {})
@@ -4533,7 +4569,7 @@ def handle(msg: object, *, session: McpAppSession | None = None) -> dict | None:
                 "id": mid,
                 "error": {"code": -32602, "message": "params must be an object"},
             }
-        if session is None or not session.supports_mcp_apps:
+        if not supports_apps:
             return {
                 "jsonrpc": "2.0",
                 "id": mid,
@@ -4553,7 +4589,11 @@ def handle(msg: object, *, session: McpAppSession | None = None) -> dict | None:
                 "id": mid,
                 "error": {"code": -32603, "message": f"resource read failed: {type(exc).__name__}"},
             }
-        return {"jsonrpc": "2.0", "id": mid, "result": {"contents": [content]}}
+        return {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": complete_result({"contents": [content]}, modern=modern),
+        }
     if method == "tools/call":
         params = msg.get("params", {})
         if not isinstance(params, dict):
@@ -4661,7 +4701,7 @@ def handle(msg: object, *, session: McpAppSession | None = None) -> dict | None:
         return {
             "jsonrpc": "2.0",
             "id": mid,
-            "result": {"content": [{"type": "text", "text": text}]},
+            "result": complete_result({"content": [{"type": "text", "text": text}]}, modern=modern),
         }
     return {
         "jsonrpc": "2.0",
