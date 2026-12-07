@@ -1,0 +1,639 @@
+{
+  "corpus_version": "autodream-zh-v1",
+  "tokenizer": "jieba-0.42.1",
+  "sample_count": 38,
+  "baseline": {
+    "bad_merge_rate": 0.3125,
+    "bad_merge_count": 5,
+    "cluster_count": 16,
+    "conflict_leak_rate": 1.0,
+    "conflict_leak_count": 5,
+    "labeled_conflict_pair_count": 5,
+    "recall_of_true_clusters": 0.7778,
+    "recalled_true_clusters": 7,
+    "true_cluster_count": 9,
+    "pending_count": 16,
+    "clusters": [
+      {
+        "case_id": "pr98",
+        "evidence_ids": [
+          "pr98-0",
+          "pr98-1",
+          "pr98-3",
+          "pr98-4"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.95,
+        "cohesion": 0.0
+      },
+      {
+        "case_id": "bridge",
+        "evidence_ids": [
+          "bridge-0",
+          "bridge-1",
+          "bridge-2"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.8,
+        "cohesion": 0.3333
+      },
+      {
+        "case_id": "seed-fork",
+        "evidence_ids": [
+          "seed-fork-0",
+          "seed-fork-1",
+          "seed-fork-2"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.8,
+        "cohesion": 0.3333
+      },
+      {
+        "case_id": "port-conflict",
+        "evidence_ids": [
+          "port-conflict-0",
+          "port-conflict-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 0.5
+      },
+      {
+        "case_id": "home-conflict",
+        "evidence_ids": [
+          "home-conflict-0",
+          "home-conflict-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 0.3333
+      },
+      {
+        "case_id": "domain-conflict",
+        "evidence_ids": [
+          "domain-conflict-0",
+          "domain-conflict-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 0.6667
+      },
+      {
+        "case_id": "taste-conflict",
+        "evidence_ids": [
+          "taste-conflict-0",
+          "taste-conflict-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 0.3333
+      },
+      {
+        "case_id": "launch",
+        "evidence_ids": [
+          "launch-0",
+          "launch-1",
+          "launch-2"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.8,
+        "cohesion": 0.1429
+      },
+      {
+        "case_id": "coffee",
+        "evidence_ids": [
+          "coffee-0",
+          "coffee-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 0.25
+      },
+      {
+        "case_id": "backup",
+        "evidence_ids": [
+          "backup-0",
+          "backup-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 0.2
+      },
+      {
+        "case_id": "same-port",
+        "evidence_ids": [
+          "same-port-0",
+          "same-port-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 0.6
+      },
+      {
+        "case_id": "different-slot",
+        "evidence_ids": [
+          "different-slot-0",
+          "different-slot-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 0.1667
+      },
+      {
+        "case_id": "different-entity",
+        "evidence_ids": [
+          "different-entity-0",
+          "different-entity-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 0.2
+      },
+      {
+        "case_id": "duplicate",
+        "evidence_ids": [
+          "duplicate-0",
+          "duplicate-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 1.0
+      },
+      {
+        "case_id": "generic-user",
+        "evidence_ids": [
+          "generic-user-0",
+          "generic-user-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 0.0
+      },
+      {
+        "case_id": "generic-project",
+        "evidence_ids": [
+          "generic-project-0",
+          "generic-project-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 0.0
+      }
+    ],
+    "proposals": [
+      {
+        "evidence_ids": [
+          "backup-0",
+          "backup-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "bridge-0",
+          "bridge-1",
+          "bridge-2"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "coffee-0",
+          "coffee-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "different-entity-0",
+          "different-entity-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "different-slot-0",
+          "different-slot-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "domain-conflict-0",
+          "domain-conflict-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "duplicate-0",
+          "duplicate-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "generic-project-0",
+          "generic-project-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "generic-user-0",
+          "generic-user-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "home-conflict-0",
+          "home-conflict-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "launch-0",
+          "launch-1",
+          "launch-2"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "port-conflict-0",
+          "port-conflict-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "pr98-0",
+          "pr98-1",
+          "pr98-3",
+          "pr98-4"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "same-port-0",
+          "same-port-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "seed-fork-0",
+          "seed-fork-1",
+          "seed-fork-2"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "taste-conflict-0",
+          "taste-conflict-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      }
+    ]
+  },
+  "current": {
+    "bad_merge_rate": 0.0714,
+    "bad_merge_count": 1,
+    "cluster_count": 14,
+    "conflict_leak_rate": 0.0,
+    "conflict_leak_count": 0,
+    "labeled_conflict_pair_count": 5,
+    "recall_of_true_clusters": 1.0,
+    "recalled_true_clusters": 9,
+    "true_cluster_count": 9,
+    "pending_count": 10,
+    "clusters": [
+      {
+        "case_id": "pr98",
+        "evidence_ids": [
+          "pr98-2",
+          "pr98-3"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 0.1667
+      },
+      {
+        "case_id": "bridge",
+        "evidence_ids": [
+          "bridge-0",
+          "bridge-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 0.5
+      },
+      {
+        "case_id": "seed-fork",
+        "evidence_ids": [
+          "seed-fork-0",
+          "seed-fork-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 0.5
+      },
+      {
+        "case_id": "port-conflict",
+        "evidence_ids": [
+          "port-conflict-0",
+          "port-conflict-1"
+        ],
+        "status": "skipped",
+        "reason": "conflict-in-cluster",
+        "confidence": null,
+        "cohesion": 0.5
+      },
+      {
+        "case_id": "home-conflict",
+        "evidence_ids": [
+          "home-conflict-0",
+          "home-conflict-1"
+        ],
+        "status": "skipped",
+        "reason": "conflict-in-cluster",
+        "confidence": null,
+        "cohesion": 0.3333
+      },
+      {
+        "case_id": "domain-conflict",
+        "evidence_ids": [
+          "domain-conflict-0",
+          "domain-conflict-1"
+        ],
+        "status": "skipped",
+        "reason": "conflict-in-cluster",
+        "confidence": null,
+        "cohesion": 0.6667
+      },
+      {
+        "case_id": "taste-conflict",
+        "evidence_ids": [
+          "taste-conflict-0",
+          "taste-conflict-1"
+        ],
+        "status": "skipped",
+        "reason": "conflict-in-cluster",
+        "confidence": null,
+        "cohesion": 0.3333
+      },
+      {
+        "case_id": "launch",
+        "evidence_ids": [
+          "launch-0",
+          "launch-1",
+          "launch-2"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.8,
+        "cohesion": 0.1429
+      },
+      {
+        "case_id": "coffee",
+        "evidence_ids": [
+          "coffee-0",
+          "coffee-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 0.25
+      },
+      {
+        "case_id": "backup",
+        "evidence_ids": [
+          "backup-0",
+          "backup-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 0.2
+      },
+      {
+        "case_id": "same-port",
+        "evidence_ids": [
+          "same-port-0",
+          "same-port-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 0.6
+      },
+      {
+        "case_id": "different-slot",
+        "evidence_ids": [
+          "different-slot-0",
+          "different-slot-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 0.1667
+      },
+      {
+        "case_id": "different-entity",
+        "evidence_ids": [
+          "different-entity-0",
+          "different-entity-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 0.2
+      },
+      {
+        "case_id": "duplicate",
+        "evidence_ids": [
+          "duplicate-0",
+          "duplicate-1"
+        ],
+        "status": "pending",
+        "reason": null,
+        "confidence": 0.65,
+        "cohesion": 1.0
+      }
+    ],
+    "proposals": [
+      {
+        "evidence_ids": [
+          "backup-0",
+          "backup-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "bridge-0",
+          "bridge-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "coffee-0",
+          "coffee-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "different-entity-0",
+          "different-entity-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "different-slot-0",
+          "different-slot-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "duplicate-0",
+          "duplicate-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "launch-0",
+          "launch-1",
+          "launch-2"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "pr98-2",
+          "pr98-3"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "same-port-0",
+          "same-port-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      },
+      {
+        "evidence_ids": [
+          "seed-fork-0",
+          "seed-fork-1"
+        ],
+        "status": "pending",
+        "user_id": "synthetic",
+        "tenant_id": "synthetic",
+        "applied_at": null
+      }
+    ]
+  }
+}
