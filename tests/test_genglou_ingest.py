@@ -187,7 +187,7 @@ class TestEventTimeChain:
         from lantai.models.tables import MemoryCandidate
 
         # extract_candidate（外部 LLM 提取器替身面）：固定高置信提取结果
-        def fake_extract(q, t):
+        def fake_extract(q, t, **_kwargs):
             return {
                 "summary": t[:400],
                 "claims": [t],
