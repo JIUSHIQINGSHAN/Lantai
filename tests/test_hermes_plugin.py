@@ -96,7 +96,8 @@ class TestCallbacks:
             def register_hook(self, name, cb):
                 hooks[name] = cb
 
-        mod.register(_FakeCtx())
+        with patch.object(mod.threading, "Thread"):
+            mod.register(_FakeCtx())
         assert "pre_llm_call" in hooks
         assert "on_session_end" in hooks
         assert callable(hooks["on_session_end"])

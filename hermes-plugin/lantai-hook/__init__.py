@@ -213,8 +213,10 @@ _PRE_LLM_BLOCK_EXIT_REASON = "blocked_by_plugin_pre_llm_call"
 # 对话写通道、backfill 给注入的记忆刷 injection_count/last_used_at（保活，干扰遗忘）。
 # 现在这几类会话只读：照常注入（底本 + 检索），不缓冲、不写底本、不写对话、不回执。
 # 环境变量 / 仓库根 .env 的 LANTAI_HOOK_READONLY_PLATFORMS 可覆盖（逗号分隔；
-# 显式写成空值 = 关闭隔离，回到修复前行为）。
+# 显式写成空值 = 关闭 platform 隔离；后台通知来源仍只读）。
 _READONLY_PLATFORMS_DEFAULT = frozenset({"cron", "subagent"})
+_READONLY_TURN_ORIGINS = frozenset({"process_notification", "delegation_result"})
+_plugin_ctx: object | None = None
 
 
 def _readonly_platforms(hook_path: str | None = None) -> frozenset[str]:
@@ -235,10 +237,19 @@ _READONLY_PLATFORMS = _readonly_platforms()
 
 
 def _is_readonly_turn(kwargs: dict) -> bool:
-    """这一轮是否来自非主会话（cron / 子智能体等）：是则只读不写。
+    """非主会话或主会话内的后台通知轮只读，仍保留检索和注入。
 
-    旧版 Hermes 不传 platform → 空串 → 按主会话处理（与修复前一致）。
+    Hermes v0.23.5+ 的通知轮可能仍带 cli / desktop platform；旧版没有
+    turn_origin 方法，或返回其他来源时，沿用原有 platform 判断。
     """
+    try:
+        turn_origin = getattr(_plugin_ctx, "turn_origin", None)
+        origin = turn_origin() if callable(turn_origin) else None
+    except Exception:
+        logger.warning("lantai-hook: 轮次来源接口不可用，沿用 platform 判断")
+        origin = None
+    if isinstance(origin, str) and origin in _READONLY_TURN_ORIGINS:
+        return True
     platform = kwargs.get("platform")
     if not isinstance(platform, str):
         return False
@@ -811,11 +822,14 @@ def _warmup() -> None:
 
 
 def register(ctx) -> None:
+    global _plugin_ctx
+
     if not validate_config():
         logger.warning(
             "lantai-hook: 配置无效，插件未注册；请检查 LANTAI_PYTHON / LANTAI_SHELL_HOOK"
         )
         return
+    _plugin_ctx = ctx
     ctx.register_hook("pre_llm_call", _on_pre_llm_call)
     ctx.register_hook("on_session_end", _on_session_end)
     threading.Thread(target=_warmup, daemon=True, name="lantai-hook-warmup").start()
