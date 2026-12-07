@@ -16,11 +16,14 @@ import lantai.storage.db as db_module
 from lantai.core.ids import new_id
 from lantai.core.time import utcnow
 from lantai.models.tables import (
+    ActionOutcome,
     ConflictEvent,
+    FailureRecord,
     MemoryCheckpoint,
     MemoryEdge,
     MemoryItem,
     MemoryProposal,
+    MemoryUsageFeedback,
     ReflectRun,
 )
 from lantai.storage.fts import init_fts, search_fts, sync_fts
@@ -996,3 +999,71 @@ class TestApplyProposalExtensions:
             mem = s.get(MemoryItem, mem_id)
             assert mem.content == "更新后的内容"
             assert mem.version == 2
+
+
+class TestFeedbackSemantics:
+    def test_omitted_feedback_is_neutral(self, reflect_env):
+        session_factory, _ = reflect_env
+        _seed(session_factory, [_mem(id="mem_neutral", content="neutral", importance=0.7)])
+
+        from lantai.evolution.reflector import record_feedback
+
+        result = record_feedback(
+            "mem_neutral", "q", helped=None, user_accepted=None, hallucination_risk=0.0
+        )
+
+        assert result["ok"] is True
+        with session_factory() as s:
+            mem = s.get(MemoryItem, "mem_neutral")
+            assert mem.use_count == 0
+            assert mem.helpful_count == 0
+            assert mem.importance == pytest.approx(0.7)
+            assert s.exec(select(FailureRecord)).all() == []
+            assert s.exec(select(ActionOutcome)).all() == []
+            feedback = s.exec(select(MemoryUsageFeedback)).one()
+            assert feedback.used is False
+            assert feedback.helped is False
+            assert feedback.user_accepted is False
+
+    def test_explicit_negative_feedback_keeps_penalty(self, reflect_env):
+        session_factory, _ = reflect_env
+        _seed(session_factory, [_mem(id="mem_negative", content="negative", importance=0.7)])
+
+        from lantai.evolution.reflector import record_feedback
+
+        result = record_feedback(
+            "mem_negative", "q", helped=False, user_accepted=False, hallucination_risk=0.0
+        )
+
+        assert result["ok"] is True
+        with session_factory() as s:
+            mem = s.get(MemoryItem, "mem_negative")
+            assert mem.use_count == 1
+            assert mem.helpful_count == 0
+            assert mem.importance == pytest.approx(0.65)
+            assert len(s.exec(select(FailureRecord)).all()) == 1
+
+    def test_high_risk_feedback_is_persisted_and_penalized(self, reflect_env):
+        session_factory, _ = reflect_env
+        _seed(session_factory, [_mem(id="mem_risk", content="risk", importance=0.7)])
+
+        from lantai.cli.mcp import handle_feedback
+
+        result = handle_feedback(
+            {
+                "memory_id": "mem_risk",
+                "query": "q",
+                "helped": True,
+                "user_accepted": True,
+                "hallucination_risk": 0.8,
+            }
+        )
+
+        assert result["ok"] is True
+        with session_factory() as s:
+            mem = s.get(MemoryItem, "mem_risk")
+            assert mem.use_count == 1
+            assert mem.importance == pytest.approx(0.74)
+            feedback = s.exec(select(MemoryUsageFeedback)).one()
+            assert feedback.hallucination_risk == pytest.approx(0.8)
+            assert len(s.exec(select(FailureRecord)).all()) == 1

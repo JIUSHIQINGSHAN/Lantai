@@ -101,8 +101,8 @@ class ProposalDecisionReq(BaseModel):
 class FeedbackReq(BaseModel):
     memory_id: str
     query: str = ""
-    helped: bool = False
-    user_accepted: bool = False
+    helped: bool | None = None
+    user_accepted: bool | None = None
     hallucination_risk: float = 0.0
 
 

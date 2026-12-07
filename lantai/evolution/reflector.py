@@ -10,8 +10,8 @@ from lantai.storage.cas import atomic_update
 def record_feedback(
     memory_id: str,
     query: str,
-    helped: bool,
-    user_accepted: bool,
+    helped: bool | None,
+    user_accepted: bool | None,
     hallucination_risk: float,
     principal=None,
 ) -> dict:
@@ -42,39 +42,46 @@ def record_feedback(
                 # service 契约是 dict（被 worker/eval/MCP 多处消费，形状不能动），
                 # 403 语义在路由边界由 _ok_or_raise 翻译；这里只报「不允许」。
                 return {"ok": False, "reason": f"forbidden: {exc.detail}"}
+        is_omitted = helped is None and user_accepted is None
         delta = (
-            (0.1 if helped else -0.05) + (0.1 if user_accepted else 0) - 0.2 * hallucination_risk
+            0.0
+            if is_omitted
+            else (0.1 if helped else -0.05)
+            + (0.1 if user_accepted else 0)
+            - 0.2 * hallucination_risk
         )
         now = utcnow()
         # 票 23：计数器改单语句原子 UPDATE——SQL 表达式（use_count+1 /
         # min(1.0, max(0.0, importance+:delta))）由 SQLite 对当前已提交值求值，
         # 并发反馈各 +1 都落库；ORM 快照 RMW 会把另一路的计数整批吃掉
         # （tests/test_counter_rmw_lost_updates.py F1 红测）。
-        atomic_update(
-            s,
-            MemoryItem,
-            memory_id,
-            values={
-                "use_count": func.coalesce(MemoryItem.use_count, 0) + 1,
-                "helpful_count": func.coalesce(MemoryItem.helpful_count, 0) + int(helped),
-                "importance": func.min(1.0, func.max(0.0, MemoryItem.importance + delta)),
-                "last_used_at": now,
-            },
-        )
+        if not is_omitted:
+            atomic_update(
+                s,
+                MemoryItem,
+                memory_id,
+                values={
+                    "use_count": func.coalesce(MemoryItem.use_count, 0) + 1,
+                    "helpful_count": func.coalesce(MemoryItem.helpful_count, 0) + int(helped),
+                    "importance": func.min(1.0, func.max(0.0, MemoryItem.importance + delta)),
+                    "last_used_at": now,
+                },
+            )
         s.refresh(mem)  # 返回值与账面读最新值（sync=False 下 ORM 属性是旧快照）
         fb = MemoryUsageFeedback(
             id=new_id("fb"),
             memory_id=memory_id,
             query=query,
-            helped=helped,
-            user_accepted=user_accepted,
+            used=not is_omitted,
+            helped=bool(helped),
+            user_accepted=bool(user_accepted),
             hallucination_risk=hallucination_risk,
             score_delta=delta,
         )
         s.add(fb)
 
         # 闭环：当用户明确拒绝、未帮助或存在高幻觉风险时，生成 ActionOutcome 与 FailureRecord
-        if not helped or not user_accepted or hallucination_risk >= 0.5:
+        if not is_omitted and (not helped or not user_accepted or hallucination_risk >= 0.5):
             from lantai.models.tables import ActionOutcome, FailureRecord
 
             act_id = new_id("out")
