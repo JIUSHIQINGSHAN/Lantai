@@ -47,6 +47,18 @@ def get_cognitive_policy(role: CognitiveRole | str) -> CognitivePolicy:
     return _POLICIES.get(role, _POLICIES[CognitiveRole.OBSERVATION])
 
 
+def role_decay_class(role: CognitiveRole | str) -> str:
+    """写入点按角色落 decay_class 的唯一真源（巡检 2026-12-02）。
+
+    ADR-0100 第 5 条起，检索打分以持久化的非空 ``MemoryItem.decay_class`` 为准，
+    只有空值才回退角色策略；而该列默认值是 ``"episodic"``、永不为空。只给 role
+    不给 decay_class 的写入点（进化链路）因此会把 RULE/PRINCIPLE 落成 episodic，
+    按 30 天半衰期衰减。写入点改用本函数显式落值，与沉封豁免、三省、法门等
+    只看 ``decay_class == "procedural"`` 的模块口径一致。
+    """
+    return get_cognitive_policy(role).decay_class
+
+
 def resolve_conflict(item_a: MemoryItem, item_b: MemoryItem) -> MemoryItem:
     """
     Resolve a cognitive conflict between two MemoryItems.
