@@ -345,6 +345,60 @@ def apply_proposal(proposal_id: str, principal=None, *, xiezhi_bypass: bool = Fa
                 _commit_rejection(s, prop)
                 return out
 
+        relative_update = None
+        if (
+            existing
+            and prop.proposal_type in ("update", "merge")
+            and (content or prop.proposal_type == "update")
+        ):
+            relative = (prop.provenance or {}).get("relative_event_time")
+            old_relative = (existing.provenance or {}).get("relative_event_time")
+            if relative or old_relative:
+                if not content:
+                    out = _reject_proposal(prop, "empty relative event update")
+                    _commit_rejection(s, prop)
+                    return out
+                from lantai.core.time_precision import validate_event_time_pair
+
+                # Replaced content must never inherit a previous relative date/anchor.
+                provenance = {**(existing.provenance or {}), **(prop.provenance or {})}
+                provenance.pop("relative_event_time", None)
+                event, precision = patch.get("event_time"), patch.get("event_time_precision", "")
+                try:
+                    event = parse_iso_utc(event) if isinstance(event, str) else event
+                    valid = (
+                        event is None or isinstance(event, datetime)
+                    ) and validate_event_time_pair(event, precision)
+                except (ValueError, TypeError, AttributeError, OverflowError):
+                    valid = False
+                if not valid:
+                    out = _reject_proposal(prop, "invalid event_time pair (I1)")
+                    _commit_rejection(s, prop)
+                    return out
+                if relative:
+                    from lantai.core.time_precision import extract_relative_event_time
+
+                    try:
+                        extracted, extracted_precision, source = extract_relative_event_time(
+                            content,
+                            message_time=datetime.fromisoformat(relative["anchor"]),
+                            source=relative["anchor_source"],
+                        )
+                        valid = (
+                            source
+                            and extracted == event
+                            and extracted_precision == precision
+                            and source == relative
+                        )
+                    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+                        valid = False
+                    if not valid:
+                        out = _reject_proposal(prop, "invalid relative event source")
+                        _commit_rejection(s, prop)
+                        return out
+                    provenance["relative_event_time"] = source
+                relative_update = (event, precision, provenance)
+
         # ── 獬豸二阶闸（v0.68 票 14）────────────────────────────────
         # 四个写内容分支（update/merge/consolidation/add）的正文都取自
         # proposed_patch——LLM 二手文本。闸位在 embed 之前、任何写库之前：
@@ -437,6 +491,10 @@ def apply_proposal(proposal_id: str, principal=None, *, xiezhi_bypass: bool = Fa
         elif prop.proposal_type == "merge" and existing:
             before = existing.model_dump(mode="json")
             existing.content = content or existing.content
+            if relative_update is not None:
+                existing.event_time, existing.event_time_precision, existing.provenance = (
+                    relative_update
+                )
             existing.version += 1
             existing.updated_at = utcnow()
             existing.source_ids = list(set(existing.source_ids + prop.evidence_ids))
@@ -695,8 +753,6 @@ def apply_proposal(proposal_id: str, principal=None, *, xiezhi_bypass: bool = Fa
                 from lantai.core.time_precision import validate_event_time_pair
 
                 if isinstance(et, str):
-                    from lantai.core.time import parse_iso_utc
-
                     try:
                         et = parse_iso_utc(et)
                     except ValueError:
@@ -777,6 +833,10 @@ def apply_proposal(proposal_id: str, principal=None, *, xiezhi_bypass: bool = Fa
         else:
             before = existing.model_dump(mode="json")
             existing.content = content
+            if relative_update is not None:
+                existing.event_time, existing.event_time_precision, existing.provenance = (
+                    relative_update
+                )
             existing.version += 1
             existing.updated_at = utcnow()
             existing.source_ids = list(set(existing.source_ids + prop.evidence_ids))

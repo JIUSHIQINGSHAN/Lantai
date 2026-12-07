@@ -463,7 +463,11 @@ def build_context(query: str, session_id: str | None = None) -> dict:
                     items.append(MemoryItem.model_validate(mem_dict))
 
         per_memory = settings.SHELL_HOOK_MAX_CHARS_PER_MEMORY
-        entries = []  # (注入行, evidence 内容, score, id)——顺序与 results 一致
+        from lantai.core.memory_hints import append_memory_hints, render_memory_hint
+        from lantai.core.time import utcnow
+
+        hint_now = utcnow()
+        entries = []  # (注入行, evidence 内容, score, id, 短提示)——顺序与 results 一致
         for r in results:
             r_mem = r.get("memory") or {}
             m_id = r_mem.get("id") or r.get("id")
@@ -523,7 +527,13 @@ def build_context(query: str, session_id: str | None = None) -> dict:
             if atomic_suffix:
                 line = f"{line}{atomic_suffix}"
                 content = f"{content}{atomic_suffix}"
-            entries.append((line, content, score, target_id))
+            hint = render_memory_hint(
+                matched_item or r_mem,
+                now=hint_now,
+                granularity=settings.SHELL_HOOK_INJECT_DATE,
+                tz=settings.SHELL_HOOK_INJECT_TZ,
+            )
+            entries.append((line, content, score, target_id, hint))
 
         # scene 聚合层（ADR-0012）：命中记忆按场景分组，导航块优先注入（渐进式披露）
         scene_lines = []
@@ -535,6 +545,12 @@ def build_context(query: str, session_id: str | None = None) -> dict:
         all_lines = scene_lines + [e[0] for e in entries]
         lines, _dropped = _apply_recall_budget(all_lines, settings.SHELL_HOOK_MAX_TOTAL_CHARS)
         detail_kept = max(0, len(lines) - len(scene_lines))
+        hint_by_line = {entry[0]: entry[4] for entry in entries}
+        lines = append_memory_hints(
+            lines,
+            [hint_by_line.get(line, "") for line in lines],
+            max_total_chars=settings.SHELL_HOOK_MAX_TOTAL_CHARS,
+        )
         evidence = [{"id": e[3], "content": e[1], "score": e[2]} for e in entries[:detail_kept]]
         latency_ms = int((time.perf_counter() - t0) * 1000)
         request_id = new_id("req")  # 回执链（ADR-0049）：一次注入调用的整体标识
