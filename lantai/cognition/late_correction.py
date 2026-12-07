@@ -27,6 +27,88 @@ from lantai.evolution.promoter import _make_checkpoint
 from lantai.models.tables import ConflictEvent, LifecycleStatus, MemoryEdge, MemoryItem
 from lantai.retrieval.temporal import _ensure_utc
 
+_LINEAGE_SCOPE_FIELDS = (
+    "tenant_id",
+    "federation_id",
+    "user_id",
+    "agent_id",
+    "session_id",
+    "namespace",
+    "domain",
+    "shared_scope",
+)
+
+
+def _same_memory_scope(left: MemoryItem, right: MemoryItem) -> bool:
+    return all(
+        getattr(left, field, None) == getattr(right, field, None) for field in _LINEAGE_SCOPE_FIELDS
+    )
+
+
+def _premise_correction_events(
+    session,
+    old_item: MemoryItem,
+    new_item: MemoryItem,
+    correction_event_id: str,
+) -> int:
+    """Record one-hop MemoryItem-only premise corrections in the caller's transaction."""
+    candidates = session.exec(
+        select(MemoryItem).where(
+            MemoryItem.status == "active",
+            MemoryItem.lifecycle_status == LifecycleStatus.ACTIVE,
+        )
+    ).all()
+    recorded = 0
+    for derived in candidates:
+        if derived.id in {old_item.id, new_item.id} or not _same_memory_scope(derived, old_item):
+            continue
+        source_ids = derived.source_ids
+        if not isinstance(source_ids, list) or not source_ids:
+            continue
+        if any(not isinstance(source_id, str) or not source_id for source_id in source_ids):
+            continue
+        source_ids = list(dict.fromkeys(source_ids))
+        sources = [session.get(MemoryItem, source_id) for source_id in source_ids]
+        # A mixed lineage array (message/document/failure/unknown ids) is a
+        # deliberate miss: never promote a string into a MemoryItem reference.
+        if any(source is None for source in sources):
+            continue
+        if any(not _same_memory_scope(source, old_item) for source in sources):
+            continue
+        if old_item.id not in source_ids:
+            continue
+
+        existing = session.exec(
+            select(ConflictEvent).where(
+                ConflictEvent.memory_id == derived.id,
+                ConflictEvent.kind == "premise_corrected",
+            )
+        ).all()
+        if any(
+            isinstance(event.detail, dict)
+            and event.detail.get("source_memory_id") == old_item.id
+            and event.detail.get("replacement_memory_id") == new_item.id
+            for event in existing
+        ):
+            continue
+        session.add(
+            ConflictEvent(
+                id=new_id("cfev"),
+                memory_id=derived.id,
+                incoming_ref="",
+                kind="premise_corrected",
+                detail={
+                    "source_memory_id": old_item.id,
+                    "replacement_memory_id": new_item.id,
+                    "correction_event_id": correction_event_id,
+                    "review_required": True,
+                },
+                status="open",
+            )
+        )
+        recorded += 1
+    return recorded
+
 
 def correction_anchor(new_item: MemoryItem) -> datetime:
     """锚(new) = new.event_time ?? new.valid_from；两者皆无时用 new.created_at（approximated）。
@@ -129,6 +211,9 @@ def apply_supersede_correction(
                 new_fact.valid_from = anchor_iso
                 s.add(new_fact)
 
+        correction_event_id = new_id("cfev")
+        _premise_correction_events(s, old_item, new_item, correction_event_id)
+
         # d. checkpoint 快照留底（旧值）
         _make_checkpoint(
             s, old_item, before, actor or reason or "late_correction", trigger="late_correction"
@@ -137,7 +222,7 @@ def apply_supersede_correction(
         # 落账：ConflictEvent(kind="override") detail 契约（spec §4.2 步骤 1/2）
         s.add(
             ConflictEvent(
-                id=new_id("cfev"),
+                id=correction_event_id,
                 memory_id=old_item.id,
                 # 票 49：incoming_ref 是冲突判别的「对方主张」引用位——存全长
                 # （语义完整性优先，工单口径；content 有摄取上界，账本不受无界输入威胁）

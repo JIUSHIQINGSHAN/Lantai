@@ -12,9 +12,12 @@
 
 import re
 
+from sqlmodel import select
+
 from lantai.core.logger import logger
 from lantai.core.settings import settings
 from lantai.core.time import ensure_aware, parse_iso_utc, resolve_display_tz
+from lantai.models.tables import ConflictEvent
 
 # 更正闸（周报 2026-11-03 P0-2）：问句里有这些回看词时，用户在问「以前怎样」，
 # 已被取代的旧值照常注入（带标记）。误判方向只会是「多留一条带标记的旧值」，
@@ -56,7 +59,54 @@ def _superseded_marker(mem: dict) -> str:
     return "[已更正：不再成立，仅作历史] "
 
 
-def _apply_supersede_guard(results: list, query: str) -> list:
+def _premise_corrected_marker() -> str:
+    return "[前提已更正，待复核] "
+
+
+def _apply_premise_correction_projection(results: list, session) -> list:
+    ids = {
+        (result.get("memory") or {}).get("id") or result.get("id")
+        for result in results
+        if isinstance(result, dict)
+    }
+    ids.discard(None)
+    if not ids:
+        return results
+    events = session.exec(
+        select(ConflictEvent).where(
+            ConflictEvent.memory_id.in_(ids),
+            ConflictEvent.kind == "premise_corrected",
+            ConflictEvent.status != "dismissed",
+        )
+    ).all()
+    marked_ids = {event.memory_id for event in events}
+    if not marked_ids:
+        return results
+    out = []
+    for result in results:
+        mem = result.get("memory") if isinstance(result, dict) else None
+        memory_id = (mem or {}).get("id") or (
+            result.get("id") if isinstance(result, dict) else None
+        )
+        if memory_id not in marked_ids:
+            out.append(result)
+            continue
+        marker = _premise_corrected_marker()
+        new_result = dict(result)
+        if isinstance(mem, dict):
+            content = mem.get("content") or ""
+            new_mem = dict(mem)
+            if not content.startswith(marker):
+                new_mem["content"] = marker + content
+            new_result["memory"] = new_mem
+        if isinstance(new_result.get("document"), str) and new_result["document"]:
+            if not new_result["document"].startswith(marker):
+                new_result["document"] = marker + new_result["document"]
+        out.append(new_result)
+    return out
+
+
+def _apply_supersede_guard(results: list, query: str, session=None) -> list:
     """注入前的更正闸：已被明确取代的旧值，不再当作当前事实注入。
 
     来源：记忆研究周报 2026-11-03 P0-2（Obsolete Facts in Agent Memory / CALM）。
@@ -70,7 +120,8 @@ def _apply_supersede_guard(results: list, query: str) -> list:
     - 问句不带回看词、且取代它的新记忆也在本次结果里 → 丢掉旧条目；
     - 否则保留，但正文前加「[已更正：YYYY-MM-DD 起不再成立，仅作历史]」。
 
-    SHELL_HOOK_SUPERSEDED_GUARD=false 时原样返回（逐字旧行为）。不改入参、不碰库。
+    SHELL_HOOK_SUPERSEDED_GUARD=false 时原样返回（逐字旧行为）。默认结果不改入参；
+    启用时从 ConflictEvent 账本投影衍生记忆的轻提示。
     """
     if not results or not getattr(settings, "SHELL_HOOK_SUPERSEDED_GUARD", True):
         return results
@@ -107,4 +158,13 @@ def _apply_supersede_guard(results: list, query: str) -> list:
         out.append(new_r)
     if dropped:
         logger.info("更正闸：%d 条已被取代的旧值未注入（新值已在本次结果里）", dropped)
-    return out
+    if session is not None:
+        return _apply_premise_correction_projection(out, session)
+    try:
+        from lantai.storage import db
+
+        with db.get_session() as ledger_session:
+            return _apply_premise_correction_projection(out, ledger_session)
+    except Exception as exc:  # noqa: BLE001 - ledger projection must not break recall
+        logger.warning("前提更正账本读取失败，保持原检索结果：%s", exc)
+        return out
