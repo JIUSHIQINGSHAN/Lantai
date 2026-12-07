@@ -62,7 +62,7 @@ def record_feedback(
                 memory_id,
                 values={
                     "use_count": func.coalesce(MemoryItem.use_count, 0) + 1,
-                    "helpful_count": func.coalesce(MemoryItem.helpful_count, 0) + int(helped),
+                    "helpful_count": func.coalesce(MemoryItem.helpful_count, 0) + int(bool(helped)),
                     "importance": func.min(1.0, func.max(0.0, MemoryItem.importance + delta)),
                     "last_used_at": now,
                 },

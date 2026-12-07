@@ -1043,6 +1043,33 @@ class TestFeedbackSemantics:
             assert mem.importance == pytest.approx(0.65)
             assert len(s.exec(select(FailureRecord)).all()) == 1
 
+    @pytest.mark.parametrize("user_accepted, expected_importance", [(True, 0.75), (False, 0.65)])
+    def test_user_accepted_only_feedback_keeps_counter_path(
+        self, reflect_env, user_accepted, expected_importance
+    ):
+        session_factory, _ = reflect_env
+        _seed(session_factory, [_mem(id="mem_accepted_only", content="accepted", importance=0.7)])
+
+        from lantai.evolution.reflector import record_feedback
+
+        result = record_feedback(
+            "mem_accepted_only",
+            "q",
+            helped=None,
+            user_accepted=user_accepted,
+            hallucination_risk=0.0,
+        )
+
+        assert result["ok"] is True
+        with session_factory() as s:
+            mem = s.get(MemoryItem, "mem_accepted_only")
+            assert mem.use_count == 1
+            assert mem.helpful_count == 0
+            assert mem.importance == pytest.approx(expected_importance)
+            feedback = s.exec(select(MemoryUsageFeedback)).one()
+            assert feedback.helped is False
+            assert feedback.user_accepted is user_accepted
+
     def test_high_risk_feedback_is_persisted_and_penalized(self, reflect_env):
         session_factory, _ = reflect_env
         _seed(session_factory, [_mem(id="mem_risk", content="risk", importance=0.7)])
