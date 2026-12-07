@@ -275,10 +275,15 @@ def run_quality_evaluation(cases: tuple[QualityCase, ...] = CASES) -> dict:
     }
 
 
-if __name__ == "__main__":
+def main() -> None:
+    """Run the offline evaluation and emit its UTF-8 JSON report."""
     import json
     import sys
 
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     print(json.dumps(run_quality_evaluation(), ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

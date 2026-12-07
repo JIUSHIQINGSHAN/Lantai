@@ -182,7 +182,7 @@ def execute_world(payload: dict, root: Path) -> dict:
                 "data_root": str(root),
                 "initial_memory_count": initial_count,
                 "network_attempts": len(network_attempts),
-                "clock": clock.utcnow().isoformat(),
+                "clock": clock.iso_utc(clock.utcnow()),
                 "user_id": principal.user_id,
                 "session_id": principal.session_id,
             },

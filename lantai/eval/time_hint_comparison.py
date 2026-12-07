@@ -8,6 +8,7 @@ Every case is an independent one-memory frame; multi-item budgets have separate 
 from datetime import UTC, datetime
 
 from lantai.core.memory_hints import append_memory_hints, render_memory_hint
+from lantai.core.time import iso_utc
 from lantai.core.time_precision import extract_message_event_time
 
 # Labels are independently specified, never derived from the classifier.
@@ -43,14 +44,14 @@ def evaluate_time_hints() -> dict:
     """Return hand-auditable date metrics and none/all/targeted reader controls."""
     anchor = datetime(2026, 12, 31, 16, 30, tzinfo=UTC)
     date_cases = (
-        ("今天", "2026-12-31T16:00:00+00:00"),
-        ("今晚", "2026-12-31T16:00:00+00:00"),
-        ("明天", "2027-01-01T16:00:00+00:00"),
-        ("明晚", "2027-01-01T16:00:00+00:00"),
-        ("昨天", "2026-12-30T16:00:00+00:00"),
-        ("昨晚", "2026-12-30T16:00:00+00:00"),
-        ("前天", "2026-12-29T16:00:00+00:00"),
-        ("后天", "2027-01-02T16:00:00+00:00"),
+        ("今天", "2026-12-31T16:00:00.000000+00:00"),
+        ("今晚", "2026-12-31T16:00:00.000000+00:00"),
+        ("明天", "2027-01-01T16:00:00.000000+00:00"),
+        ("明晚", "2027-01-01T16:00:00.000000+00:00"),
+        ("昨天", "2026-12-30T16:00:00.000000+00:00"),
+        ("昨晚", "2026-12-30T16:00:00.000000+00:00"),
+        ("前天", "2026-12-29T16:00:00.000000+00:00"),
+        ("后天", "2027-01-02T16:00:00.000000+00:00"),
         ("明天体检，今晚早睡", None),
         ("5月6日体检", None),
         ("下周三答辩", None),
@@ -72,7 +73,7 @@ def evaluate_time_hints() -> dict:
         event, _, _ = extract_message_event_time(
             text, message_time=anchor, source="offline:message"
         )
-        actual = event.isoformat() if event else None
+        actual = iso_utc(event) if event else None
         correct += actual == expected
         hits += expected is not None and actual is not None
         misbindings += actual is not None and actual != expected
