@@ -377,6 +377,9 @@ async def test_crystal_decisions_require_confirmation_input_and_keep_scope(
                 context_id,
                 "document.querySelector('#decisionSteps').value = '核对输入\\n复核结论'; document.querySelector('#decisionConfirm').click()",
             )
+            await page.wait(
+                "window.__calls.filter(call => call.name === 'crystal_decide').length === 1"
+            )
             calls = await page.evaluate("window.__calls")
             decision_state = await _app_eval(
                 page,
