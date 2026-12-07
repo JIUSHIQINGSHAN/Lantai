@@ -1,6 +1,6 @@
 """autodream 蒸馏测试：聚类 / 规划纯函数 + 端到端待审落库（不 mock 内部逻辑）。"""
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
@@ -72,18 +72,138 @@ def test_cluster_memories_pure():
     ]
 
 
+def _fixed_mem(mid: str, content: str) -> MemoryItem:
+    m = _mem(content)
+    m.id = mid
+    m.created_at = datetime(2026, 1, 1, tzinfo=UTC)
+    return m
+
+
+def test_pr98_shanghai_beijing_regression():
+    """PR 原始五条合成输入：泛词不能带入无关猫咪和数据库记忆。"""
+    items = [
+        _fixed_mem("a", "用户住在上海，喜欢咖啡"),
+        _fixed_mem("b", "用户住在北京，通勤很长"),
+        _fixed_mem("c", "项目使用 Postgres 数据库"),
+        _fixed_mem("d", "用户讨厌数据库迁移的繁琐"),
+        _fixed_mem("e", "用户的猫叫咪咪，用户很爱它"),
+    ]
+    clusters = cluster_memories(items)
+    assert [[m.id for m in c] for c in clusters] == [["c", "d"]]
+    assert cluster_memories(list(reversed(items))) == clusters
+
+
+@pytest.mark.parametrize(
+    "texts",
+    [
+        ["咖啡", "咖啡 牛奶", "牛奶"],
+        ["咖啡 牛奶", "咖啡", "牛奶"],
+    ],
+)
+def test_cluster_does_not_merge_through_keyword_bridges(texts):
+    items = [_fixed_mem(str(i), text) for i, text in enumerate(texts)]
+    assert [[m.id for m in c] for c in cluster_memories(items)] == [["0", "1"]]
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "conflict"),
+    [
+        ("用户住在上海，喜欢咖啡", "用户住在北京，通勤很长", True),
+        ("用户住在上海", "用户居住在北京", True),
+        ("用户住在上海", "用户住在上海，喜欢咖啡", False),
+        ("用户住在上海", "用户工作地是北京", False),
+        ("张三住在上海", "李四住在北京", False),
+        ("服务A 端口 8080", "服务A 端口 9090", True),
+        ("服务A 端口 8080", "服务B 端口 9090", False),
+        ("服务A 端口 8080", "服务A 端口 8080 再次确认", False),
+        ("服务A 端口 8080", "服务A 端口 9090 再次确认", True),
+        ("服务A 端口 8080", "服务A 端口 8080运行正常", False),
+        ("服务A 端口 8080", "服务A 端口 未确认", False),
+        ("公司域名是 example.com", "公司域名改为 new-example.com", True),
+        ("公司域名是 example.com", "公司邮箱是 hi@example.com", False),
+        ("用户喜欢咖啡", "用户讨厌咖啡", True),
+        ("用户喜欢咖啡", "用户喜欢茶", False),
+        ("用户喜欢咖啡", "用户讨厌牛奶", False),
+        ("用户的工作地是上海", "用户工作地是北京", True),
+        ("服务A版本是1.0", "服务A版本是2.0", True),
+        ("公司邮箱是 hi@example.com", "公司邮箱是 other@example.com", True),
+        ("公司域名是 EXAMPLE.COM", "公司域名是 example.com", False),
+        ("公司域名是 example.com", "公司域名是 example.com 再次确认", False),
+        ("服务A版本是1.0", "服务A版本是1.0 运行正常", False),
+        ("", "未知的自由文本", False),
+    ],
+)
+def test_text_pair_conflict_is_pure_and_symmetric(left, right, conflict):
+    from lantai.evolution.autodream import text_pair_conflicts
+
+    assert text_pair_conflicts(left, right) is conflict
+    assert text_pair_conflicts(right, left) is conflict
+
+
+def test_conflicting_plan_is_skipped_without_a_patch():
+    plan = plan_distillation([_fixed_mem("a", "用户住在上海"), _fixed_mem("b", "用户住在北京")])
+    assert plan["status"] == "skipped"
+    assert plan["reason"] == "conflict-in-cluster"
+    assert plan["evidence_ids"] == ["a", "b"]
+    assert "proposed_patch" not in plan
+
+
+def test_plan_checks_conflict_between_non_seed_members():
+    plan = plan_distillation(
+        [
+            _fixed_mem("a", "咖啡"),
+            _fixed_mem("b", "用户住在上海，咖啡"),
+            _fixed_mem("c", "用户住在北京，咖啡"),
+        ]
+    )
+    assert plan["status"] == "skipped"
+    assert plan["evidence_ids"] == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_conflict_skips_entire_cluster_before_daily_limit(autodream_env, monkeypatch, dry_run):
+    from lantai.core.settings import settings
+
+    monkeypatch.setattr(settings, "AUTODREAM_MAX_DAILY", 1)
+    session_factory, _ = autodream_env
+    with session_factory() as s:
+        s.add_all(
+            [
+                _fixed_mem("a", "用户住在上海，咖啡"),
+                _fixed_mem("b", "用户住在北京，咖啡"),
+                _fixed_mem("c", "咖啡"),  # 全簇跳过，不只删除冲突那两条
+                _fixed_mem("d", "发布会需要彩排"),
+                _fixed_mem("e", "发布会预算已经批准"),
+            ]
+        )
+        s.commit()
+    result = run_autodream_once(dry_run=dry_run)
+    assert result["clusters"] == 2
+    assert result["plans"] == 1
+    assert result["skipped"] == ["conflict-in-cluster"]
+    with session_factory() as s:
+        props = s.exec(select(MemoryProposal)).all()
+        if dry_run:
+            assert props == []
+        else:
+            assert len(props) == 1
+            assert props[0].status == "pending"
+            assert props[0].evidence_ids == ["d", "e"]
+        assert len(s.exec(select(MemoryItem)).all()) == 5
+
+
 def test_plan_distillation_pure():
     """纯函数：新值在前、去重、evidence 溯源、置信度随簇大小递增。"""
     cluster = [
         _mem("公司域名是 example.com", days=60),
         _mem("公司域名是 example.com", days=30),  # 重复内容 → 去重
-        _mem("公司域名改为 new-example.com", days=0),
+        _mem("公司域名是 example.com，证书自动续期", days=0),
     ]
     plan = plan_distillation(cluster)
     assert plan["proposal_type"] == "add"
     assert plan["evidence_ids"] == [m.id for m in cluster]
     content = plan["proposed_patch"]["content"]
-    assert content.index("new-example.com") < content.index("example.com")  # 新值在前
+    assert content.startswith("- 公司域名是 example.com，证书自动续期")  # 新记录在前
     assert content.count("example.com") == 2  # 重复的一条被去重
     assert plan["confidence"] == 0.8  # 0.5 + 0.15 * (3-1)
     assert plan["proposed_patch"]["lane"] == "fact"
@@ -93,7 +213,7 @@ def test_run_autodream_dry_run_writes_nothing(autodream_env):
     """dry-run：规划但不落库（宁 miss 不脏写：不写不算错，写才是风险）。"""
     session_factory, _ = autodream_env
     with session_factory() as s:
-        s.add_all([_mem("服务A 端口 8080"), _mem("服务A 端口 9090")])
+        s.add_all([_mem("服务A 端口 8080"), _mem("服务A 端口 8080，支持健康检查")])
         s.commit()
     result = run_autodream_once(dry_run=True)
     assert result["clusters"] >= 1
@@ -107,7 +227,7 @@ def test_run_autodream_apply_pending(autodream_env):
     """apply：落 pending 提案，绝不自动应用（宁 miss 不脏写）。"""
     session_factory, _ = autodream_env
     with session_factory() as s:
-        s.add_all([_mem("服务A 端口 8080"), _mem("服务A 端口 9090")])
+        s.add_all([_mem("服务A 端口 8080"), _mem("服务A 端口 8080，支持健康检查")])
         s.commit()
     result = run_autodream_once(dry_run=False)
     assert result["created"] == 1
@@ -140,7 +260,7 @@ def test_run_autodream_proposal_inherits_owner(autodream_env):
         s.add_all(
             [
                 _owned_mem("服务A 端口 8080", "user-old", 3),
-                _owned_mem("服务A 端口 9090", "user-new", 1),
+                _owned_mem("服务A 端口 8080，支持健康检查", "user-new", 1),
             ]
         )
         s.commit()
@@ -166,8 +286,8 @@ def test_scheduled_worker_creates_pending_and_records_run(autodream_env):
         s.add_all(
             [
                 _mem("服务A 端口 8080", days=3),
-                _mem("服务A 端口 9090", days=2),
-                _mem("服务A 端口 9090 再次确认", days=1),
+                _mem("服务A 端口 8080，支持健康检查", days=2),
+                _mem("服务A 端口 8080 再次确认", days=1),
             ]
         )
         s.commit()
