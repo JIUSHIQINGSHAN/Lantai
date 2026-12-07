@@ -923,8 +923,9 @@ def handle_feedback(params: dict) -> dict:
     req = FeedbackReq(
         memory_id=params.get("memory_id", ""),
         query=params.get("query", ""),
-        helped=params.get("helped", False),
-        user_accepted=params.get("user_accepted", False),
+        helped=params.get("helped"),
+        user_accepted=params.get("user_accepted"),
+        hallucination_risk=params.get("hallucination_risk", 0.0),
     )
     # 归属（票 .scratch/readside-gaps/13）：宿主透传 user_id 才校验，不透传不过滤
     return record_feedback_entry(req, principal=_principal_from_params(params))
@@ -2534,6 +2535,7 @@ TOOLS = {
                 "query": {"type": "string"},
                 "helped": {"type": "boolean"},
                 "user_accepted": {"type": "boolean"},
+                "hallucination_risk": {"type": "number", "minimum": 0.0, "maximum": 1.0},
             },
             "required": ["memory_id"],
         },
