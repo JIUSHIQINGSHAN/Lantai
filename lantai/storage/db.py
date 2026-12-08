@@ -2,6 +2,7 @@
 数据库初始化与 FTS5 全文搜索
 """
 
+from sqlalchemy import event
 from sqlmodel import Session, SQLModel, create_engine
 
 from lantai.core.logger import logger
@@ -25,6 +26,17 @@ from lantai.storage.migrations import (
 # 「压缩前抢救 daemon 线程并发写库」，随删除案改写——参数本体对其余并发写
 # 路径仍有价值，删理由不删参数）
 engine = create_engine(settings.DATABASE_URL, echo=False, connect_args={"timeout": 30})
+
+
+def configure_sqlite_connection(dbapi_connection, connection_record=None) -> None:
+    """Enable SQLite secure deletion; connection setup must remain best-effort."""
+    try:
+        dbapi_connection.execute("PRAGMA secure_delete=ON")
+    except Exception as exc:  # pragma: no cover - exercised by the contract probe
+        logger.warning("SQLite secure_delete 初始化失败，继续使用当前连接: %s", exc)
+
+
+event.listen(engine, "connect", configure_sqlite_connection)
 
 # ── Schema 版本化（v0.6 Ticket 01，借鉴 aiduMEI v18.3 Fast-Update）──
 # PRAGMA user_version 记录数据库结构版本；未版本化库（全新库或 v0.5 及以前

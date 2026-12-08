@@ -373,6 +373,8 @@ class Settings(BaseSettings):
     # sk-...」这类正当密钥记忆强制挂起人工裁决（假阳性放大器）；shadow
     # 检测+记录+不阻断，与 hook 输出面防明文密钥断言一进一出互补。
     SECRET_GUARD_MODE: str = "shadow"
+    # 写入前凭据脱敏默认关闭，保持 shadow 仅记录不改正文的既有契约。
+    SECRET_GUARD_REDACT: bool = False
 
     # 勘合（票据 .scratch/kanhe-idempotency/01，上游 f0.3 `2b90cee` 同款）：
     # 潜移异步写入幂等回执的 done 态寿命（天）。accepted 租约（600s）是机制

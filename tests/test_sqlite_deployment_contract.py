@@ -78,6 +78,20 @@ def test_measured_busy_timeout_is_30s(production_engine):
     assert _pragma(production_engine, "busy_timeout") == 30000
 
 
+def test_measured_secure_delete_is_on_by_default(production_engine):
+    assert _pragma(production_engine, "secure_delete") == 1
+
+
+def test_secure_delete_setup_failure_is_tolerated():
+    from lantai.storage.db import configure_sqlite_connection
+
+    class BrokenConnection:
+        def execute(self, _statement):
+            raise RuntimeError("simulated pragma failure")
+
+    configure_sqlite_connection(BrokenConnection(), None)
+
+
 def test_deployment_docs_journal_mode_claim_matches_reality(production_engine):
     """双向合同：文档对模式的声称必须与实测一致，且不许沉默。"""
     measured = _pragma(production_engine, "journal_mode")

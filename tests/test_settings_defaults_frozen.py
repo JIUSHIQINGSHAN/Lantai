@@ -189,6 +189,7 @@ FROZEN_DEFAULTS = {
     # 守藏（ADR-0096）：写入来源信任分级默认 enforce。off = 退回无分级（off 对照）
     "SOURCE_TRUST_MODE": "enforce",
     "SECRET_GUARD_MODE": "shadow",
+    "SECRET_GUARD_REDACT": False,
     "IDEMPOTENCY_TTL_DAYS": 7,
     "SHIYI_SCAN_BUDGET_MS": 800,
     "WIKI_ENABLED": True,

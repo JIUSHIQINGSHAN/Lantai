@@ -269,9 +269,10 @@ def prepare_dialogue(
     from lantai.security.injection_guard import assert_no_prompt_injection
 
     assert_no_prompt_injection(text)
-    from lantai.security.secret_guard import detect_secret_shapes
+    from lantai.security.secret_guard import detect_secret_shapes, redact_secret_text
 
     secret_hits = detect_secret_shapes(text)
+    text = redact_secret_text(text)
     fp_data = fastpath_check(text)
     if fp_data:
         lane, initial_status = fp_data["lane"], "fastpath"

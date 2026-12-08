@@ -21,17 +21,72 @@ from lantai.core.logger import logger
 _SECRET_PATTERNS: dict[str, re.Pattern[str]] = {
     "openai_key": re.compile(r"sk-[A-Za-z0-9_-]{20,}"),
     "aws_access_key": re.compile(r"AKIA[0-9A-Z]{16}"),
-    "github_token": re.compile(r"ghp_[A-Za-z0-9]{36}"),
+    "github_token": re.compile(r"gh[opsu]_[A-Za-z0-9]{20,}"),
     "github_pat": re.compile(r"github_pat_[A-Za-z0-9_]{60,}"),
     "huggingface_token": re.compile(r"hf_[A-Za-z0-9]{34,}"),
     "google_api_key": re.compile(r"AIza[0-9A-Za-z_-]{35}"),
+    "slack_token": re.compile(r"xox[baprs]-[A-Za-z0-9-]{20,}"),
+    "jwt": re.compile(
+        r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])"
+    ),
+    "url_password": re.compile(
+        r"(?i)(?<![A-Za-z0-9_])(?:[a-z][a-z0-9+.-]*://)[^\s/@:]+:([^\s/@]+)@"
+    ),
+    "credential_assignment": re.compile(
+        r"(?i)\b[A-Z][A-Z0-9_]*(?:PASSWORD|PASSWD|TOKEN|SECRET|API_KEY|PRIVATE_KEY|ACCESS_KEY)\s*=\s*([^\s,;]+)"
+    ),
 }
+
+_REDACTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("url_password", _SECRET_PATTERNS["url_password"]),
+    ("credential_assignment", _SECRET_PATTERNS["credential_assignment"]),
+    *tuple(
+        (name, pattern)
+        for name, pattern in _SECRET_PATTERNS.items()
+        if name not in {"url_password", "credential_assignment"}
+    ),
+)
 
 
 def find_secret_shapes(content: str) -> list[str]:
     """返回命中的密钥形状名称列表;无命中返回空列表。"""
     normalized = unicodedata.normalize("NFKC", content or "")
     return [name for name, pat in _SECRET_PATTERNS.items() if pat.search(normalized)]
+
+
+def redact_secret_text(content: str, *, enabled: bool | None = None) -> str:
+    """按开关在写入前替换凭据，保留普通文本与数字原样。"""
+    if not content:
+        return content or ""
+    if enabled is None:
+        from lantai.core.settings import settings
+
+        enabled = settings.SECRET_GUARD_REDACT
+    if not enabled:
+        return content
+
+    # Preserve ordinary full-width prose exactly; NFKC remains the detector's
+    # compatibility layer, while redaction itself only rewrites matched spans.
+    if not any(pattern.search(content) for _, pattern in _REDACTION_PATTERNS):
+        return content
+    text = content
+    for name, pattern in _REDACTION_PATTERNS:
+        if name == "url_password":
+            text = pattern.sub(
+                lambda match: match.group(0).replace(match.group(1), "<redacted:url_password>"),
+                text,
+            )
+        elif name == "credential_assignment":
+            text = pattern.sub(
+                lambda match: (
+                    match.group(0)[: match.group(0).find(match.group(1))]
+                    + "<redacted:credential_assignment>"
+                ),
+                text,
+            )
+        else:
+            text = pattern.sub(f"<redacted:{name}>", text)
+    return text
 
 
 def detect_secret_shapes(content: str) -> list[str]:

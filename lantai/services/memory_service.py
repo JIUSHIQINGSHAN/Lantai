@@ -374,9 +374,20 @@ def _add_memory(
     # 密钥熔断（X-06，v0.63 票 02）：REST/MCP 写入面此前完全不过密钥闸
     # （仅 dialogue 摄取有）。shadow 默认：检测+记录不阻断；enforce 命中
     # 在候选创建后转待审（见下方三个创建点的 route_secret_hits）。
-    from lantai.security.secret_guard import detect_secret_shapes
+    from lantai.security.secret_guard import detect_secret_shapes, redact_secret_text
 
     secret_hits = detect_secret_shapes(req.content)
+    redacted_values = {
+        field: redact_secret_text(getattr(req, field) or "")
+        for field in ("content", "title", "url")
+    }
+    updates = {
+        field: value
+        for field, value in redacted_values.items()
+        if value != (getattr(req, field) or "")
+    }
+    if updates:
+        req = req.model_copy(update=updates)
 
     def _route_secret(result: dict) -> dict:
         from lantai.security.secret_guard import route_secret_hits
@@ -688,9 +699,20 @@ def add_memory_async(
 
     # 密钥熔断（X-06）：入队内容检测（shadow 记录）；enforce 在冲刷落库时
     # 由 _create_candidate_* 出口路由转待审
-    from lantai.security.secret_guard import detect_secret_shapes
+    from lantai.security.secret_guard import detect_secret_shapes, redact_secret_text
 
     secret_hits = detect_secret_shapes(req.content)
+    redacted_values = {
+        field: redact_secret_text(getattr(req, field) or "")
+        for field in ("content", "title", "url")
+    }
+    updates = {
+        field: value
+        for field, value in redacted_values.items()
+        if value != (getattr(req, field) or "")
+    }
+    if updates:
+        req = req.model_copy(update=updates)
     buffer = get_coalesce_buffer()
     context_value = attribution if attribution is not None else req.attribution
     context = resolve_attribution(req.session_id, context_value)
