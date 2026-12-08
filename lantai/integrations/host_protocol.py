@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 
-from lantai.core.text import normalize_session_id
+from lantai.core.text import normalize_session_id, valid_purge_session_id
 
 # 宿主事件名（`hook_event_name`）的边界：Claude Code 的取值是 PascalCase 短标识
 # （SessionStart / UserPromptSubmit / Stop …）。它是**标签不是身份**——超长、非字符串、
@@ -32,6 +32,7 @@ ACTION_BACKFILL = "backfill"
 ACTION_VETO = "retrieval_veto"
 ACTION_CHECKPOINT = "checkpoint"
 ACTION_CHECKPOINT_WRITE = "checkpoint_write"
+ACTION_SESSION_PURGE = "session_purge"
 
 _NOOP_EVENTS: frozenset[str] = frozenset(
     {"Stop", "SessionEnd", "PreCompact", "SubagentStop", "Notification"}
@@ -200,6 +201,12 @@ def parse_host_request(raw: str) -> HostRequest | None:
 
     if action == ACTION_CHECKPOINT:
         return HostRequest(action=ACTION_CHECKPOINT, event=event)
+
+    if action == ACTION_SESSION_PURGE:
+        session_id = data.get("session_id")
+        if not valid_purge_session_id(session_id):
+            return None
+        return HostRequest(action=ACTION_SESSION_PURGE, session_id=session_id, event=event)
 
     if action == ACTION_CHECKPOINT_WRITE:
         # 注意：此处 session_id 不过 normalize_session_id（抽取前的既有差异），

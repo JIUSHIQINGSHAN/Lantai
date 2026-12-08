@@ -31,6 +31,7 @@ import os
 import subprocess
 import sys
 import threading
+import uuid
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -195,6 +196,7 @@ _session_buffers: dict[str, list[dict]] = {}
 _session_turns: dict[str, int] = {}
 # v0.15（ADR-0022）：已注入底本（checkpoint）的会话集——每会话首轮注入一次
 _checkpoint_injected: set[str] = set()
+_checkpoint_claims: dict[str, str] = {}
 _CHECKPOINT_INJECTED_MAX = 50  # 防会话集无限膨胀（只影响首轮注入标记）
 # Hermes v0.22.6+：别的插件在 pre_llm_call 返回 {"action": "block"} 否决这一轮时，
 # 本轮 on_session_end 的 turn_exit_reason 就是这个值（agent/turn_context.py）。
@@ -583,6 +585,29 @@ def _call_checkpoint_write(session_id: str, blocks: dict) -> None:
         _discard_proc(proc)
 
 
+def _call_session_purge(session_id: str) -> bool:
+    """Send an exact-session cleanup request, requiring an explicit acknowledgement."""
+    proc = _ensure_proc()
+    if proc is None or not _wait_ready():
+        return False
+    try:
+        with _lock:
+            line = (json.dumps({"type": "session_purge", "session_id": session_id}) + "\n").encode(
+                "utf-8"
+            )
+            response = _request_line(proc, line, _DIALOGUE_TIMEOUT)
+        data = json.loads(response.decode("utf-8"))
+        return (
+            isinstance(data, dict)
+            and data.get("ok") is True
+            and data.get("session_id") == session_id
+        )
+    except (OSError, ValueError, AssertionError) as exc:
+        logger.warning("lantai-hook: session purge failed: %r", exc)
+        _discard_proc(proc)
+        return False
+
+
 def build_session_blocks(messages: list[str]) -> dict:
     """五段块构建（ADR-0022 纯函数，宁 miss 不脏写：命中才填）。
 
@@ -697,7 +722,9 @@ def _valid_session_id(value) -> bool:
         isinstance(value, str)
         and value == value.strip()
         and len(value) <= 128
-        and not any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in value)
+        and not any(
+            ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F or 0xD800 <= ord(c) <= 0xDFFF for c in value
+        )
     )
 
 
@@ -730,9 +757,14 @@ def _on_pre_llm_call(**kwargs) -> dict | None:
     )
     # ADR-0022：会话首轮先注入底本（与查询长度/触发词无关，每会话一次）
     ck = None
-    if session_id and session_id not in _checkpoint_injected:
-        _mark_checkpoint_injected(session_id)
+    if session_id and _mark_checkpoint_injected(session_id):
         ck = _call_checkpoint()
+        if not ck:
+            with _lock:
+                _checkpoint_injected.discard(session_id)
+        else:
+            with _lock:
+                _checkpoint_claims[session_id] = str(kwargs.get("turn_id") or "")
     if len(q) < _MIN_QUERY_CHARS:
         return {"context": ck} if ck else None
     # 原「≤15 字且无触发词就跳过」已移除（续审 2026-10-31 P0-3）：它在插件侧先于
@@ -777,12 +809,16 @@ def _on_pre_llm_call(**kwargs) -> dict | None:
     return {"context": ctx} if ctx else None
 
 
-def _mark_checkpoint_injected(session_id: str) -> None:
+def _mark_checkpoint_injected(session_id: str) -> bool:
     """登记已注入底本的会话（有界：超容量清空重建，只影响首轮标记）。"""
     with _lock:
+        if session_id in _checkpoint_injected:
+            return False
         if len(_checkpoint_injected) >= _CHECKPOINT_INJECTED_MAX:
             _checkpoint_injected.clear()
+            _checkpoint_claims.clear()
         _checkpoint_injected.add(session_id)
+        return True
 
 
 def _on_session_end(**kwargs) -> None:
@@ -790,6 +826,12 @@ def _on_session_end(**kwargs) -> None:
     session_id = kwargs.get("session_id") or ""
     if not _valid_session_id(session_id) or not session_id:
         return
+    with _lock:
+        turn_id = str(kwargs.get("turn_id") or "")
+        if _checkpoint_claims.get(session_id) == turn_id:
+            _checkpoint_claims.pop(session_id, None)
+            if kwargs.get("turn_exit_reason") == _PRE_LLM_BLOCK_EXIT_REASON:
+                _checkpoint_injected.discard(session_id)
     if _is_readonly_turn(kwargs):
         # 非主会话只读：不写底本五段块、不 flush 对话写通道（pre_llm_call 也没缓冲）。
         return
@@ -806,6 +848,79 @@ def _on_session_end(**kwargs) -> None:
     if blocks:
         _call_checkpoint_write(session_id, blocks)
     _flush_session(session_id)
+
+
+def _on_session_delete(session_id="", reason="", profile=None, **kwargs) -> None:
+    """Delete transient sources, without ever flushing deleted buffered messages."""
+    if not isinstance(reason, str) or reason not in {
+        "delete",
+        "prune",
+        "ghost_prune",
+        "profile_repair",
+    }:
+        return
+    deleted_ids = kwargs.get("deleted_ids")
+    ids = [session_id, *(deleted_ids if isinstance(deleted_ids, (list, tuple)) else [])]
+    seen = set()
+    pending_requests = []
+    for sid in ids:
+        if not _valid_session_id(sid) or not sid or sid in seen:
+            continue
+        seen.add(sid)
+        with _lock:
+            _session_buffers.pop(sid, None)
+            _session_turns.pop(sid, None)
+            _checkpoint_injected.discard(sid)
+            _checkpoint_claims.pop(sid, None)
+        pending_requests.append((sid, _queue_session_purge(sid)))
+    # Persist the complete batch before the first potentially blocking request.
+    for sid, pending in pending_requests:
+        if _call_session_purge(sid) and pending is not None:
+            with contextlib.suppress(OSError):
+                pending.unlink(missing_ok=True)
+
+
+def _queue_session_purge(session_id: str) -> Path | None:
+    """Persist only the ID before attempting transport (CLI callbacks may exit early)."""
+    try:
+        repo = Path(_SHELL_HOOK).resolve().parent.parent
+        home = None
+        for name in ("LANTAI_HOME", "REMEMBRANCE_HOME"):
+            value = os.environ.get(name)
+            if value is None:
+                value = _dotenv_value(repo / ".env", name)
+            if value:
+                home = Path(value)
+                break
+        if home is None:
+            user_data = (
+                Path.home() / "AppData/Local/remembrance-data"
+                if sys.platform == "win32"
+                else Path.home() / ".remembrance-data"
+            )
+            home = user_data if (user_data / "remembrance.db").is_file() else repo
+        queue = home / "pending-session-purges"
+        queue.mkdir(parents=True, exist_ok=True)
+        path = queue / (uuid.uuid4().hex + ".json")
+        temporary = path.with_suffix(".tmp")
+        with temporary.open("x", encoding="utf-8") as handle:
+            json.dump({"session_id": session_id}, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+        return path
+    except (OSError, ValueError):
+        logger.warning("lantai-hook: unable to persist session cleanup request", exc_info=True)
+        return None
+
+
+def _on_post_compaction(session_id="", old_session_id="", **kwargs) -> None:
+    """Re-arm only the compacted session; fetch fresh checkpoint on its next turn."""
+    if not _valid_session_id(session_id) or not session_id:
+        return
+    with _lock:
+        _checkpoint_injected.discard(session_id)
+        _checkpoint_claims.pop(session_id, None)
 
 
 def _warmup() -> None:
@@ -832,5 +947,7 @@ def register(ctx) -> None:
     _plugin_ctx = ctx
     ctx.register_hook("pre_llm_call", _on_pre_llm_call)
     ctx.register_hook("on_session_end", _on_session_end)
+    ctx.register_hook("on_session_delete", _on_session_delete)
+    ctx.register_hook("post_compaction", _on_post_compaction)
     threading.Thread(target=_warmup, daemon=True, name="lantai-hook-warmup").start()
-    logger.info("lantai-hook: pre_llm_call 注入 + on_session_end 对话写入已注册（预热中）")
+    logger.info("lantai-hook: 注入、对话写入、会话删除与压缩后重注入已注册（预热中）")

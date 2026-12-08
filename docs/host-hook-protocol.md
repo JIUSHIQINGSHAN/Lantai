@@ -95,6 +95,7 @@ stdout: {"context": "...", "evidence": [...], "event_id": "rev_...", "request_id
 | `retrieval_veto` | `"type": "retrieval_veto"` | 否决作废：这一轮被宿主否决，作废其检索事件（ADR-0084） |
 | `checkpoint` | `"type": "checkpoint"` | 读取上次会话五段快照（底本注入） |
 | `checkpoint_write` | `"type": "checkpoint_write"` | 落五段快照（会话结束） |
+| `session_purge` | `"type": "session_purge"` | 精确清理已删除会话的暂存来源（本地可信控制面，ADR-0106） |
 
 ### 2.1 `query`
 
@@ -160,6 +161,27 @@ stdout: {"context": "...", "evidence": [...], "event_id": "rev_...", "request_id
 
 回执链配套语义（ADR-0084）：`vetoed` 是终态，迟到的 `backfill` 不把它拖回 `acked`、不回写保活计数；`missed` 扫描不碰它；可追溯报告单列计数。注入侧约定：插件把回执延后到 `on_session_end`（确认未被否决才发），被否决轮发本帧而非回执——假注入计数从根上不产生。
 
+### 2.6 `session_purge`（会话删除，ADR-0106）
+
+请求：`{"type":"session_purge","session_id":"sess-1"}`。标识必须原样非空，
+最长 128 字符，无首尾空白、控制字符或 Unicode 代理字符；非法整帧返回 `{}`，
+不裁剪或模糊匹配。成功响应 `{"ok":true,"session_id":"sess-1"}`，未知会话也
+幂等成功；异常或超时 `{}` 不代表清理完成。
+
+单事务删除目标底本和未晋升候选，抹检索原话、归一化哈希和回执内容并置
+`vetoed`，阻断待执行关联提案。独占原文及分块删除；共用、已晋升来源保留。
+正式记忆保留并标注来源删除，在案牍待复核。详见 [ADR-0106](adr/0106-hermes-session-lifecycle.md)。
+
+Hermes 插件注册 `on_session_delete`：仅 `delete`、`prune`、`ghost_prune`、
+`profile_repair` 清理 `session_id` 和 `deleted_ids` 中去重的合法标识；`archive`、
+`empty_sweep` 和未知原因不动。缓冲直接丢弃，绝不写出已删消息。回调不是广播，
+只在执行删除的进程触发，也不保证恰好一次；插件先把内容为空、只有标识的请求
+写到数据目录的 `pending-session-purges/`，服务启动时补做，成功后才移除。
+
+`post_compaction(session_id, old_session_id="", ...)` 只重置当前会话的底本注入
+标记，空旧标识表示原地压缩；下一轮现读最新底本，只注入一次。失败或该轮被
+否决不消耗补注资格。压缩回调不写对话、底本或回执；只读轮策略保持不变。
+
 ---
 
 ## 3. 超时与降级
@@ -167,10 +189,10 @@ stdout: {"context": "...", "evidence": [...], "event_id": "rev_...", "request_id
 | 设置 | 默认 | 适用 |
 |---|---|---|
 | `SHELL_HOOK_TIMEOUT` | 2s | `query` / `backfill` / `retrieval_veto` / `checkpoint` / `checkpoint_write` |
-| `SHELL_HOOK_DIALOGUE_TIMEOUT` | 30s | `dialogue`（含 LLM 提取） |
+| `SHELL_HOOK_DIALOGUE_TIMEOUT` | 30s | `dialogue`（含 LLM 提取） / `session_purge`（数据库清理） |
 
 - **超时按通道分型**（v0.65 D-04）：写与簿记通道（`dialogue` / `backfill` /
-  `retrieval_veto` / `checkpoint` / `checkpoint_write`）超时 → `{}`——部分结果比
+  `retrieval_veto` / `checkpoint` / `checkpoint_write` / `session_purge`）超时 → `{}`——部分结果比
   无结果更危险（误导 LLM）；`query` 通道例外：带 `_query_fallback` 兜底，超时
   降级返回画像帧（置顶画像无检索依赖，不该被检索超时连带丢弃）。
 - **超时轮的迟到事件就地收尾**：宿主超时拿到的是兜底画像帧（**不带 `event_id`**），

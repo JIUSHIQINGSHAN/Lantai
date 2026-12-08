@@ -101,12 +101,16 @@ class TestCallbacks:
         assert "pre_llm_call" in hooks
         assert "on_session_end" in hooks
         assert callable(hooks["on_session_end"])
+        assert callable(hooks["on_session_delete"])
+        assert callable(hooks["post_compaction"])
 
     def test_plugin_yaml_declares_hooks(self):
         yaml_path = PLUGIN_PATH.parent / "plugin.yaml"
         text = yaml_path.read_text(encoding="utf-8")
         assert "pre_llm_call" in text
         assert "on_session_end" in text
+        assert "on_session_delete" in text
+        assert "post_compaction" in text
 
 
 class TestCheckpointInjection:

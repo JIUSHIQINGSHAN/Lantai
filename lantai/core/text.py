@@ -7,6 +7,19 @@ import unicodedata
 SESSION_ID_MAX_CHARS = 128
 
 
+def valid_purge_session_id(value: object) -> bool:
+    """Destructive requests require an exact nonempty ID, without normalization."""
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and value == value.strip()
+        and len(value) <= SESSION_ID_MAX_CHARS
+        and not any(
+            ord(c) < 32 or 127 <= ord(c) <= 159 or 0xD800 <= ord(c) <= 0xDFFF for c in value
+        )
+    )
+
+
 # 票 28：LIKE 模式串字面化的单一转义真源（hybrid 降级臂 / shiyi 拾遗预筛共用）。
 # 用户文本里的 % _ \ 是 SQL LIKE 的通配与转义元字符，不转义即过匹配：
 # 裸 `_` 查询等于 `%_%`（全库命中）、`foo_bar` 会把 `fooXbar` 当通配捞进。

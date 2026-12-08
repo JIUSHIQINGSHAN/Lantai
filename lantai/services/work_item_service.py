@@ -8,6 +8,7 @@ from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from sqlalchemy import func
 from sqlmodel import select
 
 from lantai.core.scheduler import worker_staleness
@@ -368,6 +369,7 @@ def project_work_items(
     for row in snapshot.get("memories", []):
         created = _aware(row.get("created_at"))
         updated = _aware(row.get("updated_at")) or created
+        source_deleted = bool((row.get("provenance") or {}).get("deleted_source_sessions"))
         items.append(
             WorkItem(
                 id=f"memory:{row['id']}",
@@ -375,9 +377,11 @@ def project_work_items(
                 source_id=row["id"],
                 title=(row.get("key") or row.get("content") or "未分类记忆")[:160],
                 summary=(row.get("content") or "")[:240],
-                section="organization_needed",
-                priority="low",
-                reason="活跃记忆尚未挂载分类树",
+                section="pending_decisions" if source_deleted else "organization_needed",
+                priority="high" if source_deleted else "low",
+                reason="来源会话已删除，等待人工复核"
+                if source_deleted
+                else "活跃记忆尚未挂载分类树",
                 risk="low",
                 status=row.get("status", "active"),
                 created_at=created,
@@ -610,7 +614,9 @@ def load_work_item_snapshot(principal=None) -> dict[str, Any]:
         memories = s.exec(
             select(MemoryItem).where(
                 MemoryItem.status == "active",
-                (MemoryItem.tree_path.is_(None)) | (MemoryItem.tree_path == ""),
+                (MemoryItem.tree_path.is_(None))
+                | (MemoryItem.tree_path == "")
+                | (func.json_array_length(MemoryItem.provenance, "$.deleted_source_sessions") > 0),
                 *([mem_scope] if mem_scope is not None else []),
             )
         ).all()

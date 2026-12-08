@@ -55,6 +55,7 @@ from lantai.integrations.host_protocol import (
     ACTION_DIALOGUE,
     ACTION_NOOP,
     ACTION_QUERY,
+    ACTION_SESSION_PURGE,
     ACTION_VETO,
     parse_host_request,
     peek_hook_event,
@@ -755,6 +756,12 @@ def _handle_checkpoint_write(session_id: str, blocks: dict) -> dict:
         return {}
 
 
+def _handle_session_purge(session_id: str) -> dict:
+    from lantai.services.session_lifecycle_service import purge_session
+
+    return purge_session(session_id)
+
+
 def _run_with_timeout(func, timeout, *args, _fallback=None, _on_abandon=None):
     """超时包装（D-04，票 `.scratch/v0.65-next-window-2026-11/01`）。
 
@@ -899,6 +906,11 @@ def _dispatch_one(raw: str) -> dict:
     if req.action == ACTION_CHECKPOINT:
         return _run_with_timeout(_handle_checkpoint, settings.SHELL_HOOK_TIMEOUT)
 
+    if req.action == ACTION_SESSION_PURGE:
+        return _run_with_timeout(
+            _handle_session_purge, settings.SHELL_HOOK_DIALOGUE_TIMEOUT, req.session_id
+        )
+
     if req.action == ACTION_CHECKPOINT_WRITE:
         return _run_with_timeout(
             _handle_checkpoint_write,
@@ -970,6 +982,10 @@ def _prewarm() -> None:
 
 
 def main():
+    if "--serve" in sys.argv and settings.API_KEY:
+        from lantai.services.session_lifecycle_service import replay_pending_session_purges
+
+        replay_pending_session_purges()
     _prewarm()
     if "--serve" in sys.argv:
         # 守护模式：NDJSON 循环，每行一个请求 → 每行一个响应。

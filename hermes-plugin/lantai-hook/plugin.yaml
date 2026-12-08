@@ -6,3 +6,5 @@ kind: standalone
 provides_hooks:
   - pre_llm_call
   - on_session_end
+  - on_session_delete
+  - post_compaction
