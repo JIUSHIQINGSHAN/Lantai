@@ -348,6 +348,59 @@ class ZhimingEngine:
             ):
                 raise ValueError("invalid or stale lifecycle transition")
 
+            if transition.to_phase == LifecyclePhase.SUPERSEDED:
+                if current not in {LifecyclePhase.ACTIVE, LifecyclePhase.WEAKENED}:
+                    raise ValueError("only active or weakened memories can be superseded")
+                if not transition.superseded_by:
+                    raise ValueError("superseding a memory requires a successor")
+                if transition.superseded_by == mem.id:
+                    raise ValueError("a memory cannot supersede itself")
+                successor = s.get(MemoryItem, transition.superseded_by)
+                if successor is None:
+                    raise ValueError("superseding memory not found")
+                if not self._check_access(
+                    owner_id=successor.user_id, tenant_id=successor.tenant_id
+                ):
+                    raise PermissionError("no access to superseding memory")
+                scope_fields = (
+                    "tenant_id",
+                    "federation_id",
+                    "user_id",
+                    "agent_id",
+                    "session_id",
+                    "namespace",
+                    "domain",
+                    "shared_scope",
+                )
+                if any(
+                    getattr(mem, field, None) != getattr(successor, field, None)
+                    for field in scope_fields
+                ):
+                    raise ValueError("superseding memories must have the same scope")
+                if successor.status != "active" or successor.lifecycle_status not in (
+                    LifecycleStatus.ACTIVE,
+                    LifecycleStatus.WEAKENED,
+                ):
+                    raise ValueError("superseding memory must be active and usable")
+
+                from lantai.cognition.late_correction import apply_supersede_correction
+
+                correction = apply_supersede_correction(
+                    mem,
+                    successor,
+                    session=s,
+                    reason=transition.reason,
+                    actor=getattr(self.principal, "user_id", "") or "",
+                )
+                if not correction.get("ok"):
+                    s.rollback()
+                    raise ValueError(f"supersede correction failed: {correction.get('error')}")
+                transition.applied = True
+                transition.updated_at = utcnow()
+                if self.session is None:
+                    s.commit()
+                return transition
+
             now = utcnow()
             # 票 23：转移落地改 CAS（WHERE lifecycle_status=计划期前置态）——
             # 陈旧计划不得覆写已推进的生命周期（retire 落地后随到的 weaken
