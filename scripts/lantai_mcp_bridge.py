@@ -56,6 +56,10 @@ def _attributed_payload(args, payload):
 
 
 PROTOCOL_VERSION = "2024-11-05"
+MODERN_PROTOCOL_VERSION = "2026-07-28"
+VERSION_META_KEY = "io.modelcontextprotocol/protocolVersion"
+CAPABILITIES_META_KEY = "io.modelcontextprotocol/clientCapabilities"
+SERVER_INFO_META_KEY = "io.modelcontextprotocol/serverInfo"
 _CONF_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lantai_remote.conf")
 _TIMEOUT = 90
 
@@ -516,6 +520,50 @@ def handle(msg):
         # Cancellation/progress are notifications, never requests for an id:null reply.
         # This synchronous bridge cannot undo an HTTP write already accepted by REST.
         return None
+    params = msg.get("params", {})
+    if not isinstance(params, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "error": {"code": -32602, "message": "params must be an object"},
+        }
+    # Keep this standalone copy aligned with lantai.cli.mcp_protocol.
+    meta = params.get("_meta")
+    modern = isinstance(meta, dict) and (VERSION_META_KEY in meta or CAPABILITIES_META_KEY in meta)
+    if modern:
+        requested = meta.get(VERSION_META_KEY)
+        error = None
+        if not isinstance(requested, str):
+            error = {"code": -32602, "message": "protocolVersion must be a string"}
+        elif requested != MODERN_PROTOCOL_VERSION:
+            error = {
+                "code": -32022,
+                "message": "Unsupported protocol version",
+                "data": {"supported": [MODERN_PROTOCOL_VERSION], "requested": requested},
+            }
+        elif not isinstance(meta.get(CAPABILITIES_META_KEY), dict):
+            error = {"code": -32602, "message": "clientCapabilities must be an object"}
+        if error is not None:
+            return {"jsonrpc": "2.0", "id": mid, "error": error}
+        if method == "initialize":
+            return {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {"code": -32601, "message": "initialize is legacy-only"},
+            }
+    if method == "server/discover":
+        return {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "supportedVersions": [MODERN_PROTOCOL_VERSION, PROTOCOL_VERSION],
+                "capabilities": {"tools": {}},
+                "resultType": "complete",
+                "ttlMs": 0,
+                "cacheScope": "public",
+                "_meta": {SERVER_INFO_META_KEY: {"name": "lantai-remote", "version": "0.4.0"}},
+            },
+        }
     if method == "initialize":
         return {
             "jsonrpc": "2.0",
@@ -529,19 +577,20 @@ def handle(msg):
     if method == "ping":
         return {"jsonrpc": "2.0", "id": mid, "result": {}}
     if method == "tools/list":
+        listed_tools = sorted(TOOLS.items()) if modern else TOOLS.items()
         return {
             "jsonrpc": "2.0",
             "id": mid,
-            "result": {"tools": [{"name": n, **meta} for n, meta in TOOLS.items()]},
+            "result": {
+                "tools": [{"name": n, **tool} for n, tool in listed_tools],
+                **(
+                    {"resultType": "complete", "ttlMs": 0, "cacheScope": "private"}
+                    if modern
+                    else {}
+                ),
+            },
         }
     if method == "tools/call":
-        params = msg.get("params", {})
-        if not isinstance(params, dict):
-            return {
-                "jsonrpc": "2.0",
-                "id": mid,
-                "error": {"code": -32602, "message": "params must be an object"},
-            }
         name = params.get("name", "")
         args = params.get("arguments", {})
         if not isinstance(args, dict):
@@ -582,6 +631,7 @@ def handle(msg):
             "jsonrpc": "2.0",
             "id": mid,
             "result": {
+                **({"resultType": "complete"} if modern else {}),
                 **({"isError": True} if isinstance(result, dict) and "error" in result else {}),
                 "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
             },

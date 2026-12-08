@@ -14,6 +14,10 @@ from dataclasses import dataclass, field
 from urllib.parse import urlencode, urlsplit
 
 PROTOCOL_VERSION = "2024-11-05"
+MODERN_PROTOCOL_VERSION = "2026-07-28"
+VERSION_META_KEY = "io.modelcontextprotocol/protocolVersion"
+CAPABILITIES_META_KEY = "io.modelcontextprotocol/clientCapabilities"
+SERVER_INFO_META_KEY = "io.modelcontextprotocol/serverInfo"
 _MAX_FRAME = 1_000_000
 _MAX_RESPONSE = 4 * 1024 * 1024
 _ID_PATTERN = r"^[A-Za-z0-9_.-]{1,128}$"
@@ -472,7 +476,36 @@ def handle(message, config):
     params = message.get("params", {})
     if not isinstance(params, dict):
         return failure(-32602, "Invalid params")
-    if method == "initialize":
+    # Mirror mcp_protocol's wire checks without importing the local service stack.
+    meta = params.get("_meta")
+    modern = isinstance(meta, dict) and (VERSION_META_KEY in meta or CAPABILITIES_META_KEY in meta)
+    if modern:
+        requested = meta.get(VERSION_META_KEY)
+        if not isinstance(requested, str):
+            return failure(-32602, "protocolVersion must be a string")
+        if requested != MODERN_PROTOCOL_VERSION:
+            return {
+                **envelope,
+                "error": {
+                    "code": -32022,
+                    "message": "Unsupported protocol version",
+                    "data": {"supported": [MODERN_PROTOCOL_VERSION], "requested": requested},
+                },
+            }
+        if not isinstance(meta.get(CAPABILITIES_META_KEY), dict):
+            return failure(-32602, "clientCapabilities must be an object")
+        if method == "initialize":
+            return failure(-32601, "initialize is legacy-only")
+    if method == "server/discover":
+        result = {
+            "supportedVersions": [MODERN_PROTOCOL_VERSION, PROTOCOL_VERSION],
+            "capabilities": {"tools": {}},
+            "resultType": "complete",
+            "ttlMs": 0,
+            "cacheScope": "public",
+            "_meta": {SERVER_INFO_META_KEY: {"name": "lantai-remote", "version": "1.0.0"}},
+        }
+    elif method == "initialize":
         result = {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {"tools": {}},
@@ -481,7 +514,10 @@ def handle(message, config):
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {"tools": [tool.schema(name) for name, tool in TOOLS.items()]}
+        listed_tools = sorted(TOOLS.items()) if modern else TOOLS.items()
+        result = {"tools": [tool.schema(name) for name, tool in listed_tools]}
+        if modern:
+            result.update(resultType="complete", ttlMs=0, cacheScope="private")
     elif method == "tools/call":
         name = params.get("name")
         if not isinstance(name, str) or name not in TOOLS:
@@ -496,6 +532,8 @@ def handle(message, config):
             result = {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
         except (ValueError, RecursionError):
             return failure(-32602, "Invalid JSON tool arguments or result")
+        if modern:
+            result["resultType"] = "complete"
     else:
         return failure(-32601, "Method not found")
     return {**envelope, "result": result}

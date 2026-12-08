@@ -17,6 +17,30 @@ Update (2026-11-19): the recall activation clause in item 2 is suspended by [ADR
 4. Ship `lantai-mcp-bridge` as a standalone stdio client. It never imports local Settings or opens the local database; it requires exactly one explicit API credential, defaults to HTTPS, disables redirects/proxy discovery, limits request/response size and timeout, and redacts upstream bodies.
 5. Permit plaintext HTTP only with a separate opt-in and a literal loopback IP. Do not accept arbitrary hostnames or use transport session IDs as business identity.
 
+### Request-scoped bridge protocol compatibility (B3)
+
+Both `lantai/cli/mcp_bridge.py` and the standalone `scripts/lantai_mcp_bridge.py`
+accept the modern reserved version and client-capability metadata with the same
+validation order as `lantai/cli/mcp_protocol.py`. Either reserved key opts into
+strict validation before any HTTP dispatch; unsupported versions return `-32022`
+with supported/requested version data and do not retry a potentially accepted write.
+Notifications remain response-free. Without reserved metadata, the legacy
+handshake keeps its `2024-11-05` fallback and existing response shapes.
+
+`server/discover` is local and advertises only the bridge's tool capability;
+the bridges do not implement the local server's app resources. Modern tool lists
+are sorted, complete, private, and have zero cache lifetime. Modern tool results
+are complete; `initialize` is legacy-only. Client capabilities belong to the
+individual request and never alter the tool allowlist or authentication. The
+REST service has no MCP metadata contract, so protocol metadata terminates at the
+bridge; existing allowlisted business fields and standalone attribution labels
+retain their prior forwarding rules.
+
+The bridge scripts intentionally retain small standard-library-only protocol
+copies so that direct isolated execution and copying the standalone script do
+not require installing Lantai or loading local settings. Subprocess/HTTP contract
+tests cover both copies alongside the existing local stdio protocol suite.
+
 ## Compatibility and rollback
 
 Both integrations are opt-in and additive. Existing local MCP and `include:mcp-lantai` setups continue unchanged. Disable the recall bundle or remove the bridge configuration to roll back. Attribution persistence is independent; do not delete schema-v46 records as an integration rollback.
