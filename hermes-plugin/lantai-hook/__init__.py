@@ -6,6 +6,7 @@
 
   - pre_llm_call：每轮对话前检索兰台记忆 → 注入 user message
     → 记录检索事件；同时把 user_message 累积到会话缓冲（v0.5 对话写通道原料）
+  - post_llm_call：按会话和轮次挂载回答，等待轮次结束检查后再核验采用迹象
   - on_session_end：每轮对话结束触发 → 缓冲 flush 给 shell_hook 对话通道
     → ingest_dialogue（fastpath 直通 / 提取建候选 / 闲聊入待审队列）
 
@@ -185,6 +186,7 @@ _MIN_QUERY_CHARS = 2
 # 会话缓冲上限（防膨胀）：条数与总字符
 _SESSION_BUFFER_MAX_MSGS = 200
 _SESSION_BUFFER_MAX_CHARS = 200_000
+_RESPONSE_MAX_CHARS = 20_000
 
 _lock = threading.Lock()
 _proc: subprocess.Popen | None = None
@@ -538,6 +540,32 @@ def _call_veto(event_id: str) -> None:
         _discard_proc(proc)
 
 
+def _call_use_check(event_id: str, evidence_ids: list[str], response: str, feedback: dict) -> None:
+    """Report answer evidence separately from the legacy injection receipt."""
+    proc = _ensure_proc()
+    if proc is None or not _wait_ready():
+        return
+    try:
+        with _lock:
+            line = (
+                json.dumps(
+                    {
+                        "type": "use_check",
+                        "event_id": event_id,
+                        "evidence_ids": evidence_ids,
+                        "response": response,
+                        "feedback": feedback,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            ).encode("utf-8")
+            _request_line(proc, line, _REQUEST_TIMEOUT)
+    except (OSError, ValueError, AssertionError) as exc:
+        logger.warning("lantai-hook: use check failed: %r", exc)
+        _discard_proc(proc)
+
+
 def _call_checkpoint() -> str | None:
     """向 serve 子进程发底本注入请求（会话首轮，失败静默降级）。"""
     proc = _ensure_proc()
@@ -660,10 +688,10 @@ def _buffer_turn(session_id: str, user_message: str, turn_id: str = "") -> dict 
         if turn_id:
             entry["turn_id"] = str(turn_id)
         buf.append(entry)
-        total = sum(len(m["text"]) for m in buf)
+        total = sum(len(m["text"]) + len(m.get("assistant_response", "")) for m in buf)
         while len(buf) > _SESSION_BUFFER_MAX_MSGS or total > _SESSION_BUFFER_MAX_CHARS:
             dropped = buf.pop(0)
-            total -= len(dropped["text"])
+            total -= len(dropped["text"]) + len(dropped.get("assistant_response", ""))
         return entry
 
 
@@ -715,6 +743,9 @@ def _flush_session(session_id: str) -> None:
         used_ids = entry.get("used_ids")
         if event_id and used_ids:
             _call_backfill(str(event_id), list(used_ids))
+            response = entry.get("assistant_response")
+            if isinstance(response, str) and response.strip():
+                _call_use_check(str(event_id), list(used_ids), response, entry.get("feedback", {}))
 
 
 def _valid_session_id(value) -> bool:
@@ -819,6 +850,45 @@ def _mark_checkpoint_injected(session_id: str) -> bool:
             _checkpoint_claims.clear()
         _checkpoint_injected.add(session_id)
         return True
+
+
+def _on_post_llm_call(**kwargs) -> None:
+    """Only attach an answer to its exact buffered turn; writes wait for veto filtering."""
+    sid = kwargs.get("session_id")
+    tid = kwargs.get("turn_id")
+    response = kwargs.get("assistant_response")
+    if (
+        _is_readonly_turn(kwargs)
+        or not _valid_session_id(sid)
+        or not sid
+        or not tid
+        or not isinstance(response, str)
+        or not response.strip()
+    ):
+        return
+    with _lock:
+        buf = _session_buffers.get(sid, [])
+        for entry in reversed(buf):
+            if entry.get("turn_id") == str(tid):
+                occupied = sum(
+                    len(e["text"]) + (len(e.get("assistant_response", "")) if e is not entry else 0)
+                    for e in buf
+                )
+                # Never evict the event ID needed by the veto cleanup chain for an answer.
+                budget = max(0, min(_RESPONSE_MAX_CHARS, _SESSION_BUFFER_MAX_CHARS - occupied))
+                entry["assistant_response"] = response[:budget]
+                feedback = kwargs.get("feedback")
+                if isinstance(feedback, dict):
+                    entry["feedback"] = {
+                        mid: {
+                            key: value
+                            for key, value in flags.items()
+                            if key in {"helped", "user_accepted"} and type(value) is bool
+                        }
+                        for mid, flags in feedback.items()
+                        if mid in entry.get("used_ids", []) and isinstance(flags, dict)
+                    }
+                break
 
 
 def _on_session_end(**kwargs) -> None:
@@ -946,8 +1016,9 @@ def register(ctx) -> None:
         return
     _plugin_ctx = ctx
     ctx.register_hook("pre_llm_call", _on_pre_llm_call)
+    ctx.register_hook("post_llm_call", _on_post_llm_call)
     ctx.register_hook("on_session_end", _on_session_end)
     ctx.register_hook("on_session_delete", _on_session_delete)
     ctx.register_hook("post_compaction", _on_post_compaction)
     threading.Thread(target=_warmup, daemon=True, name="lantai-hook-warmup").start()
-    logger.info("lantai-hook: 注入、对话写入、会话删除与压缩后重注入已注册（预热中）")
+    logger.info("lantai-hook: 注入、回答采用观察、对话写入及会话生命周期已注册（预热中）")

@@ -99,6 +99,7 @@ class TestCallbacks:
         with patch.object(mod.threading, "Thread"):
             mod.register(_FakeCtx())
         assert "pre_llm_call" in hooks
+        assert callable(hooks["post_llm_call"])
         assert "on_session_end" in hooks
         assert callable(hooks["on_session_end"])
         assert callable(hooks["on_session_delete"])
@@ -108,6 +109,7 @@ class TestCallbacks:
         yaml_path = PLUGIN_PATH.parent / "plugin.yaml"
         text = yaml_path.read_text(encoding="utf-8")
         assert "pre_llm_call" in text
+        assert "post_llm_call" in text
         assert "on_session_end" in text
         assert "on_session_delete" in text
         assert "post_compaction" in text

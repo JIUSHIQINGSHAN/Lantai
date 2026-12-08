@@ -96,6 +96,7 @@ stdout: {"context": "...", "evidence": [...], "event_id": "rev_...", "request_id
 | `checkpoint` | `"type": "checkpoint"` | 读取上次会话五段快照（底本注入） |
 | `checkpoint_write` | `"type": "checkpoint_write"` | 落五段快照（会话结束） |
 | `session_purge` | `"type": "session_purge"` | 精确清理已删除会话的暂存来源（本地可信控制面，ADR-0106） |
+| `use_check` | `"type": "use_check"` | 回答后核验采用迹象，与注入次数分账（ADR-0107） |
 
 ### 2.1 `query`
 
@@ -184,11 +185,41 @@ Hermes 插件注册 `on_session_delete`：仅 `delete`、`prune`、`ghost_prune`
 
 ---
 
+### 2.7 `use_check`（回答采用观察，ADR-0107）
+
+请求：`{"type":"use_check","event_id":"rev_...","evidence_ids":["mem_..."],"response":"避开花生。"}`。
+`event_id` 必须为非空字符串；`evidence_ids` 为 1–200 个非空字符串，去重；
+`response` 为非空字符串，最多 200000 字符。非法整帧返回 `{}`，不回落查询。
+只有已确认注入的事件可观察；逐条取事件召回、注入回执与本帧证据的交集，
+跳过不存在和已归档记忆，否决事件不写。响应包含 `ok`、`event_id`、观察到的
+`used_ids`，不覆盖原来的注入回执。
+
+自动观察经统一文本规范化后用分词重合判断；英文不匹配单词内部子串，
+有数字的记忆须全部数字一致。结果只表示词面采用迹象，不证明因果依赖。
+观察写入既有反馈账本：`id="use_"+sha256(event_id+NUL+memory_id)`，
+`used` 表示命中，`helped/user_accepted=false`、`score_delta=0`，不调整记忆权重
+或显式反馈次数；`query` 为空、`session_id` 取事件，回答原文不持久化。
+同事件同记忆只存一次；报表统计观察时应按 `use_` 前缀筛选，不把它视为人工负反馈。
+考功巡检报告的 `answer_use` 列表逐记忆给出 `observed_count`（观察次数）、
+`used_signal`（词面命中次数）；只覆盖本次可见且纳入巡检的记忆，不参与评分。
+
+可选 `feedback` 是可信调用方明确提供的逐记忆布尔标记，例如
+`{"mem_...":{"helped":true}}`；仅接受 `helped`、`user_accepted`，不从回复文字
+或 `completed` 推断。Hermes 未提供这些标记时只观察、不产生显式反馈。
+只有首次观察可经既有反馈入口提交标记，省略仍传 `None`，不当成拒绝。
+
+Hermes `post_llm_call` 仅按精确的会话、轮次标识挂载回答及标记；缺失标识不猜测。
+插件最多保留回答前 20000 字符，文字和回答合计受每会话 200000 字符上限约束。
+余量不足只截回答，不挤掉原消息和否决凭据。
+`on_session_end` 先排除否决轮，再发送注入回执与本帧；只读轮不挂载、不发送。
+无回答或旧宿主没有轮次标识时继续只发原有注入回执。进程中断可能漏观察，
+不补造采用或负反馈。
+
 ## 3. 超时与降级
 
 | 设置 | 默认 | 适用 |
 |---|---|---|
-| `SHELL_HOOK_TIMEOUT` | 2s | `query` / `backfill` / `retrieval_veto` / `checkpoint` / `checkpoint_write` |
+| `SHELL_HOOK_TIMEOUT` | 2s | `query` / `backfill` / `use_check` / `retrieval_veto` / `checkpoint` / `checkpoint_write` |
 | `SHELL_HOOK_DIALOGUE_TIMEOUT` | 30s | `dialogue`（含 LLM 提取） / `session_purge`（数据库清理） |
 
 - **超时按通道分型**（v0.65 D-04）：写与簿记通道（`dialogue` / `backfill` /

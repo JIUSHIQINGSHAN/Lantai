@@ -14,6 +14,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
+from sqlalchemy import case, func
 from sqlmodel import Session, select
 
 from lantai.core.acl import SYSTEM_VIEWER, is_system_viewer, viewer_of
@@ -21,7 +22,7 @@ from lantai.core.auth import Principal
 from lantai.core.logger import logger
 from lantai.core.time import iso_utc, utcnow
 from lantai.llm.fence import wrap_as_data
-from lantai.models.tables import MemoryItem
+from lantai.models.tables import MemoryItem, MemoryUsageFeedback
 from lantai.storage import db
 from lantai.storage.cas import atomic_update
 
@@ -32,6 +33,7 @@ _LATEST_KAOGONG_REPORT: dict[str, Any] = {
     "demoted": 0,
     "kept": 0,
     "details": [],
+    "answer_use": [],
     "evaluated_at": None,
 }
 
@@ -276,6 +278,7 @@ class KaogongEngine:
                 "demoted": 0,
                 "kept": 0,
                 "details": [],
+                "answer_use": [],
                 "evaluated_at": iso_utc(utcnow()),
                 "skipped_no_principal": True,
             }
@@ -342,12 +345,30 @@ class KaogongEngine:
                 kept_count += 1
 
         s.commit()
+        # Observational counts are report-only: never feed the scoring inputs above.
+        answer_use = [
+            {"memory_id": mid, "observed_count": count, "used_signal": used}
+            for mid, count, used in s.exec(
+                select(
+                    MemoryUsageFeedback.memory_id,
+                    func.count(MemoryUsageFeedback.id),
+                    func.sum(case((MemoryUsageFeedback.used.is_(True), 1), else_=0)),
+                )
+                .where(
+                    MemoryUsageFeedback.memory_id.in_([mem.id for mem in items]),
+                    MemoryUsageFeedback.id.startswith("use_", autoescape=True),
+                )
+                .group_by(MemoryUsageFeedback.memory_id)
+                .order_by(MemoryUsageFeedback.memory_id)
+            ).all()
+        ]
         report = {
             "evaluated": len(items),
             "promoted_longterm": promoted_count,
             "demoted": demoted_count,
             "kept": kept_count,
             "details": details,
+            "answer_use": answer_use,
             "evaluated_at": iso_utc(utcnow()),
         }
         _LATEST_KAOGONG_REPORT = deepcopy(report)

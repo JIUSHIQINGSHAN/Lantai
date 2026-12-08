@@ -33,6 +33,7 @@ ACTION_VETO = "retrieval_veto"
 ACTION_CHECKPOINT = "checkpoint"
 ACTION_CHECKPOINT_WRITE = "checkpoint_write"
 ACTION_SESSION_PURGE = "session_purge"
+ACTION_USE_CHECK = "use_check"
 
 _NOOP_EVENTS: frozenset[str] = frozenset(
     {"Stop", "SessionEnd", "PreCompact", "SubagentStop", "Notification"}
@@ -58,6 +59,9 @@ class HostRequest:
     request_id: str | None = None
     blocks: dict = field(default_factory=dict)
     event: str = ""
+    evidence_ids: tuple[str, ...] = ()
+    response: str = ""
+    feedback: dict = field(default_factory=dict)
 
 
 def _normalize_hook_event(value) -> str:
@@ -198,6 +202,42 @@ def parse_host_request(raw: str) -> HostRequest | None:
         if not (isinstance(event_id, str) and event_id.strip()):
             return None
         return HostRequest(action=ACTION_VETO, event_id=event_id, event=event)
+
+    if action == ACTION_USE_CHECK:
+        event_id = data.get("event_id")
+        ids = data.get("evidence_ids")
+        response = data.get("response")
+        feedback = data.get("feedback", {})
+        if not (
+            isinstance(event_id, str)
+            and event_id.strip()
+            and isinstance(ids, list)
+            and 0 < len(ids) <= 200
+            and all(isinstance(mid, str) and mid.strip() for mid in ids)
+            and isinstance(response, str)
+            and response.strip()
+            and len(response) <= 200_000
+            and isinstance(feedback, dict)
+        ):
+            return None
+        if any(
+            mid not in ids
+            or not isinstance(flags, dict)
+            or any(
+                key not in {"helped", "user_accepted"} or type(value) is not bool
+                for key, value in flags.items()
+            )
+            for mid, flags in feedback.items()
+        ):
+            return None
+        return HostRequest(
+            action=ACTION_USE_CHECK,
+            event_id=event_id,
+            evidence_ids=tuple(dict.fromkeys(ids)),
+            response=response,
+            event=event,
+            feedback=feedback,
+        )
 
     if action == ACTION_CHECKPOINT:
         return HostRequest(action=ACTION_CHECKPOINT, event=event)

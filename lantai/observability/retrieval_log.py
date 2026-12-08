@@ -224,7 +224,9 @@ def _touch_keepalive(mem_ids: list[str], *, principal=None, event_id: str = "") 
 def backfill_used_ids(
     event_id: str, used_ids: list[str], request_id: str | None = None, *, principal=None
 ) -> None:
-    """宿主回执：哪些被召回的记忆真正被用进回答（整体覆盖语义）。
+    """宿主注入回执（整体覆盖语义），不证明回答真实采用。
+
+    Hermes 的 used_ids 是已注入 evidence_ids；回答采用迹象另走 record_answer_use。
 
     回执链一等化（ADR-0049）：回执成功 → receipt_status="acked" + receipt_at 落定。
     request_id 提供时与事件列核对——不一致如实记日志（不拒绝、不改状态；
@@ -307,6 +309,92 @@ def backfill_used_ids(
         _touch_keepalive(bump, principal=principal, event_id=event_id)
     except Exception:
         logger.exception("retrieval used_ids backfill failed (non-fatal)")
+
+
+def record_answer_use(
+    event_id: str, evidence_ids: list[str], response: str, feedback: dict | None = None
+) -> dict:
+    """Observe lexical answer support, without endorsing or reweighting memories.
+
+    A deterministic feedback ID makes observation replay safe even across restarts.
+    Only acknowledged injected IDs from this retrieval may be observed. The answer
+    is transient; the ledger stores no answer text. Lexical overlap is a signal,
+    not proof of causal use or a user's judgement.
+    """
+    import hashlib
+    import re
+
+    import jieba
+    from sqlalchemy.dialects.sqlite import insert
+
+    from lantai.core.text import normalize_for_index
+    from lantai.models.tables import MemoryUsageFeedback
+
+    answer = normalize_for_index(response).casefold()
+    used = []
+    explicit = []
+    with db.get_session() as s:
+        event = s.get(RetrievalEvent, event_id)
+        if not event or event.receipt_status != "acked":
+            return {"ok": False, "reason": "unacknowledged event"}
+        allowed = set(event.result_ids or []) & set(event.used_ids or [])
+        for mid in dict.fromkeys(evidence_ids):
+            if mid not in allowed:
+                continue
+            memory = s.get(MemoryItem, mid)
+            if not memory or memory.status != "active":
+                continue
+            text = normalize_for_index(memory.content).casefold()
+            terms = {
+                token
+                for token in jieba.cut(text)
+                if len(token.strip()) >= 2 and re.search(r"[\w]", token)
+            } - {"喜欢", "记住", "以后", "用户", "我的", "我们", "可以", "需要", "使用"}
+            numbers = set(re.findall(r"[0-9]+(?:\.[0-9]+)?", text))
+            terms |= numbers
+            matched = any(
+                re.search(r"(?<![a-z0-9_])" + re.escape(term) + r"(?![a-z0-9_])", answer)
+                if term.isascii()
+                else term in answer
+                for term in terms
+            )
+            # A changed quantity must not be counted just because its subject overlaps.
+            matched = bool(matched) and numbers <= set(re.findall(r"[0-9]+(?:\.[0-9]+)?", answer))
+            fb_id = "use_" + hashlib.sha256(f"{event_id}\0{mid}".encode()).hexdigest()
+            inserted = s.exec(
+                insert(MemoryUsageFeedback)
+                .values(
+                    id=fb_id,
+                    memory_id=mid,
+                    query="",
+                    session_id=event.session_id or "",
+                    used=matched,
+                    helped=False,
+                    user_accepted=False,
+                    hallucination_risk=0.0,
+                    score_delta=0.0,
+                    created_at=utcnow(),
+                )
+                .on_conflict_do_nothing(index_elements=["id"])
+            )
+            if matched:
+                used.append(mid)
+            flags = (feedback or {}).get(mid)
+            if flags and inserted.rowcount:
+                explicit.append((mid, flags))
+        s.commit()
+    from lantai.models.schemas import FeedbackReq
+    from lantai.services.evolution_service import record_feedback_entry
+
+    for mid, flags in explicit:
+        record_feedback_entry(
+            FeedbackReq(
+                memory_id=mid,
+                query=f"hermes:{event_id}",
+                **flags,
+            )
+        )
+    return {"ok": True, "event_id": event_id, "used_ids": used}
 
 
 def mark_vetoed(event_id: str) -> bool:

@@ -56,6 +56,7 @@ from lantai.integrations.host_protocol import (
     ACTION_NOOP,
     ACTION_QUERY,
     ACTION_SESSION_PURGE,
+    ACTION_USE_CHECK,
     ACTION_VETO,
     parse_host_request,
     peek_hook_event,
@@ -902,6 +903,18 @@ def _dispatch_one(raw: str) -> dict:
 
     if req.action == ACTION_VETO:
         return _run_with_timeout(_handle_veto, settings.SHELL_HOOK_TIMEOUT, req.event_id)
+
+    if req.action == ACTION_USE_CHECK:
+        from lantai.observability.retrieval_log import record_answer_use
+
+        return _run_with_timeout(
+            record_answer_use,
+            settings.SHELL_HOOK_TIMEOUT,
+            req.event_id,
+            list(req.evidence_ids),
+            req.response,
+            req.feedback,
+        )
 
     if req.action == ACTION_CHECKPOINT:
         return _run_with_timeout(_handle_checkpoint, settings.SHELL_HOOK_TIMEOUT)

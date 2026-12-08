@@ -1002,6 +1002,17 @@ class TestApplyProposalExtensions:
 
 
 class TestFeedbackSemantics:
+    def test_helped_only_does_not_imply_rejection(self, reflect_env):
+        session_factory, _ = reflect_env
+        _seed(session_factory, [_mem(id="mem_helped_only", content="helpful", importance=0.7)])
+        from lantai.evolution.reflector import record_feedback
+
+        assert record_feedback("mem_helped_only", "q", True, None, 0.0)["ok"]
+        with session_factory() as s:
+            assert s.get(MemoryItem, "mem_helped_only").importance == pytest.approx(0.8)
+            assert s.exec(select(FailureRecord)).all() == []
+            assert s.exec(select(ActionOutcome)).all() == []
+
     def test_omitted_feedback_is_neutral(self, reflect_env):
         session_factory, _ = reflect_env
         _seed(session_factory, [_mem(id="mem_neutral", content="neutral", importance=0.7)])
