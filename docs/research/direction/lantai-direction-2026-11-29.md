@@ -1,5 +1,7 @@
 # 兰台每周发展方向与代码改进建议（2026-11-29 期）
 
+> 2026-12-09 审阅补记：本篇统计、版本与模拟均是作者当时记录，历史提交数量、Hermes 接口引入版本及发布动态未由本轮独立复核。主线 `3fdbfb22` 已修通知轮只读；`af68b067` 补会话生命周期，`5047f400` 补写前脱敏与安全删除。不能再把这些列成当前未做事项。插件以宿主结构化轮次来源为依据，不能把用户正文中的通知形状当成可信身份。真 Hermes 完整会话验收未由本轮重新证明。
+
 > 由 Maya（Sesame 的 AI 助手）撰写，经小号 jiushiqingshand-dev 提交。本期原定 11 月 29 日运行，因额度用完暂停，12 月 2 日恢复后完成。
 > 基线：master `c674b19e`（2026-12-01 21:30，含 #91）。Hermes 对照版本：v0.23.6（2026-12-02 发布）。
 
@@ -29,7 +31,7 @@
 
 **改法。**
 - `register(ctx)` 时把 `ctx` 存起来；`_is_readonly_turn` 里加一条：`ctx.turn_origin()` 属于 `{"process_notification", "delegation_result"}` 时只读。按 Hermes 说明“新值可能会加”，只认这两个值，其他值照旧。
-- 旧版 Hermes 没有这个方法：用 `getattr(ctx, "turn_origin", None)` 兜底，拿不到就走现有逻辑。可以再加一道保底：`user_message` 以 `[IMPORTANT: Background process` 或 `[ASYNC DELEGATION` 开头时也只读。
+- 旧版 Hermes 没有这个方法：用 `getattr(ctx, "turn_origin", None)` 兼容，拿不到就沿用已定义的平台判断并明确来源未知。用户可以自己输入通知形状的文字，不能用正文前缀冒充可信轮次来源。
 - 只读轮照样检索、注入记忆，只是不进缓冲、不写底本和对话通道，和 cron 一致。
 
 **验收。**
