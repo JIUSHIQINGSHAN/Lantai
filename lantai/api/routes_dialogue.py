@@ -1,6 +1,6 @@
 """对话写通道路由（Ticket 01）——薄路由，业务全在 dialogue.ingest_dialogue。
 
-POST /dialogue   对话文本写入（fastpath 直通 / 提取建候选 / 闲聊入待审队列）
+POST /dialogue   对话文本写入（fastpath 直通 / 提取建候选 / 闲聊沙汰为 rejected）
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Request

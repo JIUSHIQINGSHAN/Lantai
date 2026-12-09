@@ -1,6 +1,6 @@
 name: lantai-hook
 version: 1.2.1
-description: "Lantai 记忆注入、回答采用观察与对话自动写入：pre_llm_call 检索注入；post_llm_call 按轮次暂存回答；on_session_end 排除否决轮后写入对话、注入回执与采用观察，明确反馈走原有入口。serve/桌面模式专用。"
+description: "Lantai 记忆注入、回答采用观察与对话自动写入：pre_llm_call 检索注入；post_llm_call 按轮次暂存回答；on_session_end 排除否决轮后写入对话（ingest_dialogue：fastpath 直通/提取建候选/闲聊沙汰为 rejected，ADR-0026）、注入回执与采用观察，明确反馈走原有入口。serve/桌面模式专用。"
 author: "Lantai System"
 kind: standalone
 provides_hooks:

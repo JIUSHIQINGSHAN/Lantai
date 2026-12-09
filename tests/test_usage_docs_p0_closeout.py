@@ -212,6 +212,19 @@ def test_plugin_yaml_chitchat_and_brand():
     assert "Remembrance" not in yaml_text, "随插件分发的 manifest 品牌必须已改 lantai"
 
 
+def test_chitchat_fate_not_misreported_in_code_docstrings():
+    """b1bd40eb 改写 plugin.yaml 时丢了闲聊去向；代码内说明也不得再写旧口径。"""
+    for rel in (
+        "hermes-plugin/lantai-hook/__init__.py",
+        "lantai/api/routes_dialogue.py",
+        "lantai/ingestion/import_service.py",
+        "docs/WHITEPAPER.md",
+    ):
+        assert "闲聊入待审队列" not in _read(rel), (
+            f"{rel} 仍谎报闲聊入待审队列（实际沙汰为 rejected，ADR-0026）"
+        )
+
+
 # ── 组 7：release 文档版本同步步骤指向真实门禁锚点────────────────────────
 
 

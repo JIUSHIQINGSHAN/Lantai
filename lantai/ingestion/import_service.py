@@ -124,7 +124,7 @@ def import_session_jsonl(
 
     - dry_run：只解析不写库（预览统计，零副作用）
     - 非 dry_run：user 消息逐条喂 ingest_dialogue（fastpath 直通 / 提取建候选 /
-      闲聊入待审队列），created_at = 消息原始时间戳
+      闲聊沙汰为 rejected），created_at = 消息原始时间戳
     - 单行摄取失败只计数不拖停整批（宁 miss 不脏写）
     """
     started = time.monotonic()

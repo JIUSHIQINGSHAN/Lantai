@@ -270,7 +270,7 @@ embedding 余弦聚类构建 `MemoryScene`（ADR-0012），heat = 成员 `use_co
 
 ### 6.3 Hermes 插件（对话自动写入）
 
-`pre_llm_call` 把 user_message 累积到有界会话缓冲，`on_session_end` 每轮对话结束 flush 给对话摄取链（`ingest_dialogue`）：直书直通、提取建候选、闲聊入待审队列 —— 对话即记忆，无需显式调用。
+`pre_llm_call` 把 user_message 累积到有界会话缓冲，`on_session_end` 每轮对话结束 flush 给对话摄取链（`ingest_dialogue`）：直书直通、提取建候选、闲聊沙汰为 rejected（ADR-0026，不进待审队列） —— 对话即记忆，无需显式调用。
 
 ---
 
