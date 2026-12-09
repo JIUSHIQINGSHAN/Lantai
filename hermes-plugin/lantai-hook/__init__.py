@@ -8,7 +8,7 @@
     → 记录检索事件；同时把 user_message 累积到会话缓冲（v0.5 对话写通道原料）
   - post_llm_call：按会话和轮次挂载回答，等待轮次结束检查后再核验采用迹象
   - on_session_end：每轮对话结束触发 → 缓冲 flush 给 shell_hook 对话通道
-    → ingest_dialogue（fastpath 直通 / 提取建候选 / 闲聊入待审队列）
+    → ingest_dialogue（fastpath 直通 / 提取建候选 / 闲聊沙汰为 rejected，ADR-0026）
 
 实现策略：常驻子进程跑 ``shell_hook.py --serve``（NDJSON 循环），
 消除冷启动开销（chromadb/jieba 只加载一次，热处理亚秒级）。
