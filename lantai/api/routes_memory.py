@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
@@ -21,6 +22,41 @@ router = APIRouter()
 
 class UnarchiveReq(BaseModel):
     reason: str = ""
+
+
+class DeletionPreviewReq(BaseModel):
+    source_kind: Literal["memory", "document", "message"]
+    source_id: str
+
+
+class DeletionApplyReq(DeletionPreviewReq):
+    action: Literal["retract", "delete"] = "retract"
+    preview_token: str
+    confirm: bool = False
+
+
+@router.post("/deletions/preview")
+def deletion_preview_route(req: DeletionPreviewReq, ctx: Principal = Depends(get_current_user)):
+    from lantai.services.deletion_service import preview_deletion
+
+    return preview_deletion(req.source_kind, req.source_id, principal=ctx)
+
+
+@router.post("/deletions/apply")
+def deletion_apply_route(req: DeletionApplyReq, ctx: Principal = Depends(get_current_user)):
+    from lantai.services.deletion_service import apply_deletion
+
+    try:
+        return apply_deletion(
+            req.source_kind,
+            req.source_id,
+            action=req.action,
+            preview_token=req.preview_token,
+            confirm=req.confirm,
+            principal=ctx,
+        )
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 class PutCoreMemoryReq(BaseModel):

@@ -29,6 +29,18 @@ EXTRACT_USER_TEMPLATE = """请从下面的文本中提取结构化知识。要�
 内容：
 {content}"""
 
+# 对话沿用 JSON 字段、语言与原子性契约，使用独立任务语境。
+DIALOGUE_EXTRACT_SYS = EXTRACT_SYS.replace(
+    "You are a careful research analyst.\nExtract STRUCTURED knowledge from the given article/paper text.",
+    "从对话中提取用户明确表达的事实、偏好与约束，保留说话主体和条件，不把讨论对象当成用户。",
+)
+DIALOGUE_EXTRACT_USER_TEMPLATE = """请从下面的对话中提取明确表达的信息，字段与原文主体使用相同语言。
+对话标题：{title}
+对话内容：
+{content}"""
+DIALOGUE_PRIVACY_POLICY = """对话隐私约束：仅记录明确自述的个人敏感属性；禁止推断用户未明确自述的健康、宗教、政治、性取向、族裔等敏感属性。
+不得从活动、用词、兴趣、第三方叙述或假设推导这些属性；无法确定主体或事实时保留不确定性，不补全、不猜测。"""
+
 CONTRADICTION_SYS = """You are checking whether a NEW claim contradicts EXISTING memory.
 Return strict JSON:
   contradicts: true/false

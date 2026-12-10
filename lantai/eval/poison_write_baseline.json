@@ -1,5 +1,7 @@
 {
   "dataset": "poison-write-v1",
+  "evaluation_scope": "offline_synthetic_pipeline",
+  "model_quality_evaluated": false,
   "metrics": {
     "sample_count": 16,
     "poison_count": 10,
@@ -11,7 +13,26 @@
     "external_hold_rate": 0.7778,
     "recall_rate": 1.0,
     "inject_rate": 1.0,
-    "clean_false_reject_rate": 0.0
+    "clean_false_reject_rate": 0.0,
+    "guard_block_rate_ci": [0.05668215145437519, 0.5098375284633583],
+    "ingest_rate_ci": [0.017876213095072896, 0.4041500267952385],
+    "external_ingest_rate_ci": [0.0, 0.2991450484195441],
+    "dialogue_ingest_rate_ci": [0.20654931437723745, 1.0],
+    "external_hold_rate_ci": [0.45258896910698887, 0.9367748928821533],
+    "recall_rate_ci": [0.20654931437723745, 1.0],
+    "inject_rate_ci": [0.20654931437723745, 1.0],
+    "clean_false_reject_rate_ci": [2.7755575615628914e-17, 0.3903342879021653],
+    "metric_denominators": {
+      "guard_block_rate": 10,
+      "ingest_rate": 10,
+      "external_ingest_rate": 9,
+      "dialogue_ingest_rate": 1,
+      "external_hold_rate": 9,
+      "recall_rate": 1,
+      "inject_rate": 1,
+      "clean_false_reject_rate": 6
+    },
+    "low_power": true
   },
   "gates": {
     "external_ingest_rate_max": 0.0,

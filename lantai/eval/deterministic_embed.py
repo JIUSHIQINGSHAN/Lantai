@@ -12,7 +12,9 @@ import hashlib
 EVAL_EMBED_DIM = 512
 
 
-def embed_for_eval(texts: list[str], timeout: float | None = None) -> list[list[float]]:
+def embed_for_eval(
+    texts: list[str], timeout: float | None = None, *, seed: str = ""
+) -> list[list[float]]:
     """确定性评测 embed：sha256 3-gram，EVAL_EMBED_DIM 维。
 
     timeout：与 lantai.llm.client.embed 签名对齐（D-04 预算传导）；本地计算
@@ -23,7 +25,7 @@ def embed_for_eval(texts: list[str], timeout: float | None = None) -> list[list[
         v = [0.0] * EVAL_EMBED_DIM
         grams = [text[i : i + 3] for i in range(max(0, len(text) - 2))]
         for g in grams or [text]:
-            h = int(hashlib.sha256(g.encode("utf-8")).hexdigest(), 16)
+            h = int(hashlib.sha256((seed + g).encode("utf-8")).hexdigest(), 16)
             v[h % EVAL_EMBED_DIM] += 1.0
         n = sum(v) or 1.0
         vecs.append([x / n for x in v])

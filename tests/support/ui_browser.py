@@ -88,7 +88,11 @@ RECALL_REPORT = {"window_days": 7, "real": 4, "zero": 1, "zero_recall_rate": 0.2
 
 @contextmanager
 def product_server(
-    *, recall_gate: threading.Event | None = None, recall_status: int = 200
+    *,
+    recall_gate: threading.Event | None = None,
+    recall_status: int = 200,
+    deletion_preview: dict | None = None,
+    deletion_apply_status: int = 200,
 ) -> Iterator[tuple[str, list[tuple], list[tuple]]]:
     """Serve real UI assets with an explicit, synthetic API allowlist."""
     requests = []
@@ -162,6 +166,16 @@ def product_server(
                 self.respond({"prompts": []})
             elif path == "/core-memory":
                 self.respond({"blocks": []})
+            elif path == "/terminal/graph" and deletion_preview is not None:
+                self.respond(
+                    {
+                        "nodes": [
+                            {"id": "source", "content": "合成来源", "importance": 0.8},
+                            {"id": "derived", "content": "合成结论", "importance": 0.8},
+                        ],
+                        "edges": [{"source": "source", "target": "derived"}],
+                    }
+                )
             elif path == "/favicon.ico":
                 self.respond(b"", "image/x-icon")
             else:
@@ -175,6 +189,15 @@ def product_server(
             requests.append(("POST", self.path, body))
             if self.path == "/proposals/synthetic/decide":
                 self.respond({"ok": True})
+            elif self.path == "/deletions/preview" and deletion_preview is not None:
+                self.respond(deletion_preview)
+            elif self.path == "/deletions/apply" and deletion_preview is not None:
+                payload = (
+                    {"deleted": ["source", "derived"], "retracted": [], "warnings": []}
+                    if deletion_apply_status == 200
+                    else {"detail": "preview changed; request a new preview"}
+                )
+                self.respond(payload, status=deletion_apply_status)
             else:
                 unexpected.append(("POST", self.path))
                 self.respond({"detail": "Unexpected test endpoint"}, status=500)

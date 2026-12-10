@@ -11,6 +11,57 @@ from lantai.core.settings import settings
 from lantai.models.tables import CognitiveRole, FailureRecord, LifecycleStatus, MemoryItem
 
 
+def render_core_slot(items: list[dict]) -> str:
+    """Render the exact sealed-core slot used by all injection paths."""
+    from lantai.llm.fence import wrap_as_data
+
+    if not items:
+        return ""
+    lines = [f"## Core Memory Vault (石室 · {len(items)}):"]
+    for idx, item in enumerate(items[:5], 1):
+        key = item.get("block_key", "core")
+        flag = " [金匮锁定]" if item.get("is_immutable", True) else " [可调整]"
+        version = item.get("version", 1)
+        fenced = wrap_as_data(str(item.get("content", "")), item_id=f"shishi-{key}", score=1.0)
+        lines.append(f"- [石室·V{idx} ({key}·v{version}){flag}] {fenced}")
+    return "\n".join(lines)
+
+
+def load_core_profile(session, *, principal, namespace: str | None) -> tuple[list[dict], dict]:
+    """Read verified sealed blocks with a complete-slot conservative byte budget."""
+    receipt = {"enabled": False, "delivered": False, "truncated": False, "tokens_upper_bound": 0}
+    if not settings.CORE_PROFILE_INJECTION_ENABLED or not namespace:
+        return [], receipt
+    from lantai.cognition.shishi import ShishiEngine
+
+    max_tokens = settings.CORE_PROFILE_MAX_TOKENS
+    if type(max_tokens) is not int or max_tokens < 1:
+        raise ValueError("CORE_PROFILE_MAX_TOKENS must be a positive int")
+    blocks = ShishiEngine(session, principal=principal).get_sealed_blocks(namespace=namespace)
+    selected, omitted, used = [], 0, 0
+    for block in blocks:
+        if not getattr(principal, "is_admin", False) and (
+            block.get("user_id") != viewer_of(principal)
+            or (block.get("tenant_id") or "") != (getattr(principal, "tenant_id", None) or "")
+        ):
+            continue
+        item = {key: block[key] for key in ("block_key", "content", "is_immutable", "version")}
+        cost = len(render_core_slot([*selected, item]).encode("utf-8"))
+        if cost > max_tokens or len(selected) >= 5:
+            omitted += 1
+            continue
+        selected.append(item)
+        used = cost
+    receipt.update(
+        enabled=True,
+        delivered=bool(selected),
+        truncated=bool(omitted),
+        tokens_upper_bound=used,
+        omitted=omitted,
+    )
+    return selected, receipt
+
+
 def _relevant_tokens(text: str) -> set[str]:
     """票 65：任务相关度分词——jieba cut + strip/lower + len>1（校雠同源口径）。"""
     return {w.strip().lower() for w in jieba.cut(text or "") if len(w.strip()) > 1}
@@ -85,6 +136,14 @@ class CognitiveContext:
     cehou_digest: list[dict] | None = None
     # 石室（v0.53 Ticket 02 ADR-0074）：高密核心记忆金匮封存与防篡改硬核切面
     shishi_digest: list[dict] | None = None
+    core_profile_receipt: dict = field(
+        default_factory=lambda: {
+            "enabled": False,
+            "delivered": False,
+            "truncated": False,
+            "tokens_upper_bound": 0,
+        }
+    )
     # 青鸟（v0.54 Ticket 02 ADR-0075）：多智能体记忆信使与异步通信切面
     qingniao_digest: list[dict] | None = None
     # 披沙（v0.56 Ticket 02 ADR-0077）：候选记忆提纯去噪切面
@@ -612,21 +671,7 @@ class CognitiveContext:
 
         # 石室（ADR-0074）：若有高密核心记忆金匮封存块，渲染石室硬核切面
         if self.shishi_digest:
-            from lantai.llm.fence import wrap_as_data
-
-            ss_items = self.shishi_digest
-            ss_lines = [f"## Core Memory Vault (石室 · {len(ss_items)}):"]
-            for idx, item in enumerate(ss_items[:5], 1):
-                bkey = item.get("block_key", "core")
-                c = item.get("content", "")
-                immutable = item.get("is_immutable", True)
-                imm_str = " [金匮锁定]" if immutable else " [可调整]"
-                ver = item.get("version", 1)
-                ss_lines.append(
-                    f"- [石室·V{idx} ({bkey}·v{ver}){imm_str}] {wrap_as_data(str(c), item_id=f'shishi-{bkey}', score=1.0)}"
-                )
-
-            sections.insert(0, "\n".join(ss_lines))
+            sections.insert(0, render_core_slot(self.shishi_digest))
 
         # 青鸟（ADR-0075）：若有待收/广播信使信函，渲染青鸟信使切面
         if self.qingniao_digest:
@@ -969,6 +1014,12 @@ class CognitiveContextBuilder:
         if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k < 1:
             raise ValueError("top_k must be a positive int")
         ctx = CognitiveContext(task=task)
+
+        selected, receipt = load_core_profile(
+            self.db, principal=self.principal, namespace=self.namespace
+        )
+        ctx.shishi_digest = selected or None
+        ctx.core_profile_receipt = receipt
 
         # 1. 拉取归属范围内的 MemoryItem，按综合分（task_relevance + confidence）排序
         memories = self.db.exec(self._owned_memory_stmt()).all()

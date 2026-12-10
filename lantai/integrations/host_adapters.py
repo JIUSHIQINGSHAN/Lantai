@@ -76,7 +76,7 @@ def adapt_response(host: str | None, result: dict, event: str | None = None) -> 
             "additionalContext": context,
         }
     }
-    for key in ("event_id", "request_id", "evidence"):
+    for key in ("event_id", "request_id", "evidence", "core_profile_receipt"):
         if result.get(key):
             out[key] = result[key]
     return out

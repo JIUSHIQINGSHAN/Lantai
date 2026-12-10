@@ -33,6 +33,7 @@ from lantai.models.tables import (
     MemoryItem,
     SkillCrystal,
     SkillPromotionAudit,
+    SkillShadowReport,
     SwarmKnowledgeEvent,
 )
 from lantai.security.injection_guard import assert_no_prompt_injection
@@ -73,7 +74,7 @@ class TongpaoEngine:
         观测数据命中獬豸时整条观测跳过；空技能名或空步骤同样不生成候选，
         避免把不完整或可执行注入带入影子评考。
         """
-        grouped: dict[str, list[dict[str, Any]]] = {}
+        grouped: dict[tuple[str, str, tuple[str, ...]], list[dict[str, Any]]] = {}
         for observation in observations:
             if not isinstance(observation, dict):
                 continue
@@ -92,7 +93,7 @@ class TongpaoEngine:
                     assert_no_prompt_injection(step)
             except ValueError:
                 continue
-            grouped.setdefault(skill_name, []).append(
+            grouped.setdefault((skill_name, trigger_rule, tuple(steps)), []).append(
                 {
                     "trigger_rule": trigger_rule,
                     "steps": steps,
@@ -102,7 +103,7 @@ class TongpaoEngine:
             )
 
         drafts: list[CrystalDraft] = []
-        for skill_name, rows in grouped.items():
+        for (skill_name, _, _), rows in grouped.items():
             first = rows[0]
             trigger_rule = first["trigger_rule"]
             steps = first["steps"]
@@ -316,6 +317,12 @@ class TongpaoEngine:
                 )
             ).first()
             if existing is not None:
+                if (
+                    self._steps_from_procedure(existing.procedure)
+                    != [step.strip() for step in draft.steps]
+                    or existing.trigger_rule != trigger_rule
+                ):
+                    raise ValueError("同名结晶的步骤版本不同，请以独立名称登记，不能复用旧成绩")
                 return existing.id
             crystal = SkillCrystal(
                 id=new_id("crystal"),
@@ -374,7 +381,13 @@ class TongpaoEngine:
         return crystal
 
     def record_shadow_result(
-        self, crystal_id: str, *, agent_id: str, success: bool
+        self,
+        crystal_id: str,
+        *,
+        agent_id: str,
+        success: bool,
+        verification_hash: str | None = None,
+        execution_id: str | None = None,
     ) -> dict[str, Any]:
         """登记一次影子执行结果，累计独立复现 Agent 数。"""
         agent_id = (agent_id or "").strip()
@@ -385,10 +398,55 @@ class TongpaoEngine:
         self._require_principal()
         if not self._is_admin(self.principal) and agent_id != self._principal_value("agent_id"):
             raise PermissionError("只能登记当前 Principal 的 Agent")
-        with self._session_scope() as session:
+        with self._assessment_scope() as session:
             crystal = self._get_crystal_for_shadow(session, crystal_id)
             if crystal.shadow_state in {"promoted", "rejected"}:
                 raise ValueError(f"结晶已处于终态 {crystal.shadow_state}")
+            if crystal.shadow_state == "pending_review":
+                raise ValueError("结晶待审，不能以新报告解除待审状态")
+            steps = self._steps_from_procedure(crystal.procedure)
+            current_hash = self._verification_hash(steps, crystal.trigger_rule)
+            if verification_hash is not None and verification_hash != current_hash:
+                raise ValueError("报告步骤版本与当前结晶不同")
+            if execution_id is not None and (
+                not isinstance(execution_id, str) or not execution_id.strip()
+            ):
+                raise ValueError("execution_id 必须为非空字符串")
+            report_id = (
+                "shadow_"
+                + hashlib.sha256(
+                    json.dumps([crystal_id, agent_id, execution_id], ensure_ascii=False).encode()
+                ).hexdigest()
+                if execution_id is not None
+                else new_id("shadow")
+            )
+            report_hash = (
+                current_hash if verification_hash is not None and execution_id is not None else ""
+            )
+            previous = session.get(SkillShadowReport, report_id)
+            if previous is not None:
+                if previous.verification_hash != report_hash or previous.decision != (
+                    "shadow_success" if success else "shadow_failure"
+                ):
+                    raise ValueError("同一执行报告的版本或结果冲突")
+                return {
+                    "crystal_id": crystal_id,
+                    "state": crystal.shadow_state,
+                    "hit_count": crystal.hit_count,
+                    "success_count": crystal.success_count,
+                    "cross_agent_count": len(self._replica_ids(crystal)),
+                }
+            session.add(
+                SkillShadowReport(
+                    id=report_id,
+                    crystal_id=crystal_id,
+                    tenant_id=crystal.tenant_id,
+                    federation_id=crystal.federation_id,
+                    evaluator=agent_id,
+                    verification_hash=report_hash,
+                    decision="shadow_success" if success else "shadow_failure",
+                )
+            )
             crystal.hit_count += 1
             if success:
                 crystal.success_count += 1
@@ -399,7 +457,6 @@ class TongpaoEngine:
             crystal.status = "observing"
             crystal.updated_at = utcnow()
             session.add(crystal)
-            session.commit()
             return {
                 "crystal_id": crystal_id,
                 "state": crystal.shadow_state,
@@ -414,18 +471,17 @@ class TongpaoEngine:
         *,
         min_success_count: int = 3,
         min_agents: int = 2,
+        _session: Session | None = None,
     ) -> dict[str, Any]:
         """执行影子考评状态机并写入 SkillPromotionAudit。"""
         self._require_principal()
         self._validate_thresholds(min_success_count, min_agents)
-        with self._session_scope() as session:
+        with self._assessment_scope(_session) as session:
             crystal = self._get_crystal(session, crystal_id)
             resolved_steps = self._steps_from_procedure(crystal.procedure)
             self._assert_skill_payload(crystal.skill_name, crystal.trigger_rule, resolved_steps)
             replica_ids = self._replica_ids(crystal)
-            verification_hash = hashlib.sha256(
-                json.dumps(resolved_steps, ensure_ascii=False, separators=(",", ":")).encode()
-            ).hexdigest()
+            verification_hash = self._verification_hash(resolved_steps, crystal.trigger_rule)
             if crystal.shadow_state in {"promoted", "rejected"}:
                 return {
                     "crystal_id": crystal.id,
@@ -436,12 +492,46 @@ class TongpaoEngine:
                     "verification_hash": verification_hash,
                     "steps": resolved_steps,
                 }
-            if not resolved_steps:
+            from lantai.security.skill_guard import skill_action_risks
+
+            reports = session.exec(
+                select(SkillShadowReport).where(
+                    SkillShadowReport.crystal_id == crystal.id,
+                    SkillShadowReport.decision.in_(["shadow_success", "shadow_failure"]),
+                )
+            ).all()
+            risks = skill_action_risks(resolved_steps)
+            version_changed = any(
+                row.verification_hash != verification_hash
+                or row.tenant_id != crystal.tenant_id
+                or row.federation_id != crystal.federation_id
+                for row in reports
+            )
+            successes = [row for row in reports if row.decision == "shadow_success"]
+            verified_count = len(successes)
+            verified_agents = sorted({row.evaluator for row in successes})
+            missing_receipts = crystal.success_count > verified_count
+            if (
+                crystal.shadow_state == "pending_review"
+                or risks
+                or version_changed
+                or missing_receipts
+            ):
+                decision = "pending_review"
+                reason = crystal.decision_reason or (
+                    "步骤版本与执行证据不同"
+                    if version_changed
+                    else "动作风险需人工复核：" + ",".join(risks)
+                )
+                crystal.shadow_state = "pending_review"
+                crystal.status = "candidate"
+                crystal.decision_reason = reason
+            elif not resolved_steps:
                 decision = "rejected"
                 reason = "步骤为空，拒绝进入公共典籍"
                 crystal.shadow_state = "rejected"
                 crystal.status = "rejected"
-            elif crystal.success_count >= min_success_count and len(replica_ids) >= min_agents:
+            elif verified_count >= min_success_count and len(verified_agents) >= min_agents:
                 decision = "approved"
                 reason = "成功次数与跨 Agent 独立复现数均达标"
                 crystal.shadow_state = "approved"
@@ -472,7 +562,6 @@ class TongpaoEngine:
                 )
             )
             session.add(crystal)
-            session.commit()
             return {
                 "crystal_id": crystal.id,
                 "decision": decision,
@@ -482,6 +571,12 @@ class TongpaoEngine:
                 "verification_hash": verification_hash,
                 "steps": resolved_steps,
             }
+
+    @staticmethod
+    def _verification_hash(steps: list[str], trigger_rule: str) -> str:
+        return hashlib.sha256(
+            json.dumps([trigger_rule, steps], ensure_ascii=False, separators=(",", ":")).encode()
+        ).hexdigest()
 
     @staticmethod
     def _steps_from_procedure(procedure: str) -> list[str]:
@@ -503,7 +598,9 @@ class TongpaoEngine:
         """将已达标结晶发布到公共典籍，并广播可增量同步的版本。"""
         self._require_principal()
         self._validate_thresholds(min_success_count, min_agents)
-        with self._session_scope() as session:
+        from lantai.services.mem_command import _queue_skill_vector, create_skill
+
+        with self._promotion_scope() as session:
             crystal = self._get_crystal(session, crystal_id)
             if not all(
                 isinstance(value, str) and value.strip()
@@ -552,7 +649,7 @@ class TongpaoEngine:
                     or event is None
                 ):
                     raise ValueError("已晋升结晶的公共技能或发布事件不可用")
-                return {
+                result = {
                     "ok": True,
                     "crystal_id": crystal.id,
                     "memory_id": memory.id,
@@ -563,20 +660,44 @@ class TongpaoEngine:
                     "steps": (memory.structure or {}).get("steps")
                     or self._steps_from_procedure(crystal.procedure),
                 }
+                _queue_skill_vector(session, memory, result, only_if_missing=True)
+                return result
 
-        evaluation = self.evaluate_crystal(
-            crystal_id, min_success_count=min_success_count, min_agents=min_agents
-        )
-        if evaluation["decision"] != "approved":
-            return {
-                "ok": False,
-                "crystal_id": crystal_id,
-                "status": "observing" if evaluation["decision"] == "deferred" else "rejected",
-                "reason": evaluation["reason"],
-            }
-
-        with self._session_scope() as session:
+            evaluation = self.evaluate_crystal(
+                crystal_id,
+                min_success_count=min_success_count,
+                min_agents=min_agents,
+                _session=session,
+            )
+            if evaluation["decision"] != "approved":
+                return {
+                    "ok": False,
+                    "crystal_id": crystal_id,
+                    "status": (
+                        "observing"
+                        if evaluation["decision"] == "deferred"
+                        else evaluation["decision"]
+                    ),
+                    "reason": evaluation["reason"],
+                }
             crystal = self._get_crystal(session, crystal_id)
+            session.refresh(crystal)
+            if (
+                crystal.shadow_state != "approved"
+                or self._verification_hash(
+                    self._steps_from_procedure(crystal.procedure), crystal.trigger_rule
+                )
+                != evaluation["verification_hash"]
+            ):
+                raise ValueError("结晶在考评后已变化，请重新考评")
+            previous = session.exec(
+                select(SkillPromotionAudit).where(
+                    SkillPromotionAudit.crystal_id == crystal.id,
+                    SkillPromotionAudit.decision == "promoted",
+                )
+            ).first()
+            if previous is not None:
+                raise ValueError("结晶已有晋升记录，不能重复发布")
             principal = self._require_principal()
             effective_principal = principal
             if self._is_admin(principal):
@@ -589,24 +710,18 @@ class TongpaoEngine:
                     federation_id=crystal.federation_id,
                 )
             resolved_steps = evaluation["steps"]
-            skill_name = crystal.skill_name
-            trigger_rule = crystal.trigger_rule
-        from lantai.services.mem_command import create_skill
-
-        skill_result = create_skill(
-            name=skill_name,
-            description=trigger_rule,
-            steps=resolved_steps,
-            tags=["crystal_promoted", "tongpao_shared"],
-            principal=effective_principal,
-            shared_scope=SHARED_SCOPE,
-        )
-        if not skill_result.get("ok"):
-            raise ValueError(skill_result.get("error", "公共技能落库失败"))
-        memory_id = skill_result["memory_id"]
-
-        with self._session_scope() as session:
-            crystal = self._get_crystal(session, crystal_id)
+            skill_result = create_skill(
+                name=crystal.skill_name,
+                description=crystal.trigger_rule,
+                steps=resolved_steps,
+                tags=["crystal_promoted", "tongpao_shared"],
+                principal=effective_principal,
+                shared_scope=SHARED_SCOPE,
+                session=session,
+            )
+            if not skill_result.get("ok"):
+                raise ValueError(skill_result.get("error", "公共技能落库失败"))
+            memory_id = skill_result["memory_id"]
             memory = session.get(MemoryItem, memory_id)
             if memory is None:
                 raise ValueError(f"公共技能记忆 {memory_id} 未找到")
@@ -654,17 +769,47 @@ class TongpaoEngine:
             session.add_all([memory, crystal])
             session.flush()
             swarm_version = event.id
-            session.commit()
-        return {
-            "ok": True,
-            "crystal_id": crystal_id,
-            "memory_id": memory_id,
-            "status": "promoted",
-            "shared_scope": SHARED_SCOPE,
-            "swarm_version": swarm_version,
-            "reason": evaluation["reason"],
-            "steps": resolved_steps,
-        }
+            skill_result.update(
+                {
+                    "crystal_id": crystal_id,
+                    "status": "promoted",
+                    "shared_scope": SHARED_SCOPE,
+                    "swarm_version": swarm_version,
+                    "reason": evaluation["reason"],
+                    "steps": resolved_steps,
+                }
+            )
+            return skill_result
+
+    @contextmanager
+    def _promotion_scope(self) -> Iterator[Session]:
+        # Promotion owns its short transaction; never commit someone else's work
+        # or issue BEGIN IMMEDIATE inside an already active caller transaction.
+        if self.session is not None and self.session.in_transaction():
+            raise ValueError("晋升需要空闲会话，不能接管调用方已有事务")
+        with self._assessment_scope() as session:
+            yield session
+
+    @contextmanager
+    def _assessment_scope(self, active_session: Session | None = None) -> Iterator[Session]:
+        if active_session is not None:
+            yield active_session
+            active_session.flush()
+            return
+        with self._session_scope() as session:
+            if session.new or session.dirty or session.deleted:
+                raise ValueError("评考不能接管调用方未提交的修改")
+            connection = session.connection()
+            if connection.connection.driver_connection.in_transaction:
+                raise ValueError("评考不能接管调用方已有事务")
+            try:
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                session.expire_all()
+                yield session
+                session.commit()
+            except Exception:
+                session.rollback()
+                raise
 
     def sync_diff(self, *, since_version: int = 0, limit: int = 100) -> dict[str, Any]:
         """按事件游标向同联邦 Agent 下发公共典籍增量。"""

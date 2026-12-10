@@ -127,7 +127,10 @@ def main() -> int:
         default="rule",
         help="回答层判官：rule=确定性要点命中（离线），llm=LLM 判官（需 API），off=不计",
     )
+    ap.add_argument("--repeats", type=int, default=1)
     args = ap.parse_args()
+    if args.repeats < 1:
+        ap.error("--repeats must be positive")
 
     dataset = build_chinese_dataset()
 
@@ -140,7 +143,10 @@ def main() -> int:
                 file=sys.stderr,
             )
         result = run_offline_eval(
-            dataset, top_k=args.top_k, judge="rule" if args.judge != "off" else "off"
+            dataset,
+            top_k=args.top_k,
+            judge="rule" if args.judge != "off" else "off",
+            repeats=args.repeats,
         )
         ok, actual = check_gates(result)
         print(render_report(result))
@@ -152,13 +158,34 @@ def main() -> int:
         return 0 if ok else 1
 
     search = _make_search(args.intent, args.top_k)
-    result = evaluate_forgetting_quality(dataset, search=search, top_k=args.top_k, judge=args.judge)
+    from lantai.eval.intervals import summarize_repeats
+
+    runs = [
+        evaluate_forgetting_quality(dataset, search=search, top_k=args.top_k, judge=args.judge)
+        for _ in range(args.repeats)
+    ]
+    result = runs[0]
+    if args.repeats > 1:
+        result = {
+            **result,
+            "repeat_runs": runs,
+            "repeat_summary": {
+                key: summarize_repeats([run["metrics"][key] for run in runs])
+                for key, value in result["metrics"].items()
+                if type(value) in (float, int)
+                and all(type(run["metrics"].get(key)) in (float, int) for run in runs)
+            },
+        }
 
     if args.json:
         print(json.dumps(result["metrics"], ensure_ascii=False, indent=2))
         return 0
 
     report = render_report(result)
+    if "repeat_summary" in result:
+        report += "\n\n重复评测（各次独立种子清理）：\n" + json.dumps(
+            result["repeat_summary"], ensure_ascii=False, indent=2
+        )
     out_dir = Path(args.out) if args.out else _DEFAULT_OUT
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"{datetime.now().astimezone().date().isoformat()}.md"

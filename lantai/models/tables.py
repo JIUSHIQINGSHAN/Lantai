@@ -431,6 +431,19 @@ class SkillPromotionAudit(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utcnow, index=True)
 
 
+class SkillShadowReport(SQLModel, table=True):
+    """A shadow execution receipt bound to the observed procedure version."""
+
+    id: str = Field(primary_key=True)
+    crystal_id: str = Field(index=True)
+    tenant_id: str | None = None
+    federation_id: str | None = None
+    evaluator: str
+    verification_hash: str
+    decision: str
+    created_at: datetime = Field(default_factory=utcnow)
+
+
 class SwarmKnowledgeEvent(SQLModel, table=True):
     """公共典籍变更序号，用于 Agent 按游标增量同步。"""
 

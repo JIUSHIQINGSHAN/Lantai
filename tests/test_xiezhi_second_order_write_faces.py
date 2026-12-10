@@ -8,6 +8,9 @@ mem:create-skill）的注入闸红→绿 + 误拒红线 + 自动面不拖停臂�
 （同 test_consolidation / test_mem_command 既有边界）。
 """
 
+import hashlib
+import json
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -645,24 +648,38 @@ class TestCreateSkillGuard:
         """对照臂：procedure 是真实表格/日志 → 照常晋升落库。"""
         fake_store = type("VS", (), {"add": lambda self, **kw: None})()
         monkeypatch.setattr("lantai.retrieval.hybrid.get_vector_store", lambda: fake_store)
+        from lantai.cognition.tongpao import CrystalDraft, TongpaoEngine
         from lantai.core.auth import Principal
         from lantai.evolution.crystal_promoter import promote_crystal
 
         session_factory = skill_env
-        _seed_crystal(
-            session_factory,
-            "cry_ok_2",
-            procedure=f"1. 检查清单如下\n{REDLINE_TABLE}\n3. 完成后记录日志",
-            replica_agent_ids=["agent-test", "agent-peer"],
-        )
         principal = Principal(
             tenant_id="tenant-test",
             user_id="crystal-user",
             agent_id="agent-test",
             federation_id="federation-test",
         )
+        trigger = "数据库发布前置检查"
+        steps = ["检查清单如下", *REDLINE_TABLE.splitlines(), "完成后记录日志"]
+        crystal_id = TongpaoEngine(principal=principal).register_crystal(
+            CrystalDraft("技巧-cry_ok_2", trigger, steps, 1, 0)
+        )
+        version = hashlib.sha256(
+            json.dumps([trigger, steps], ensure_ascii=False, separators=(",", ":")).encode()
+        ).hexdigest()
+        for index, actor in enumerate(("agent-test", "agent-peer", "agent-test")):
+            TongpaoEngine(principal=replace(principal, agent_id=actor)).record_shadow_result(
+                crystal_id,
+                agent_id=actor,
+                success=True,
+                verification_hash=version,
+                execution_id=f"run-{index}",
+            )
         with patch("lantai.services.mem_command.embed", return_value=[[0.1] * 8]):
-            res = promote_crystal("cry_ok_2", principal=principal)
+            res = promote_crystal(crystal_id, principal=principal)
         assert res["ok"] is True, "真实表格被误杀——禁止提交"
         with session_factory() as s:
-            assert s.get(SkillCrystal, "cry_ok_2").status == "promoted"
+            assert s.get(SkillCrystal, crystal_id).status == "promoted"
+            memory = s.get(MemoryItem, res["memory_id"])
+            assert memory.structure["steps"] == steps
+            assert all(row in memory.content for row in REDLINE_TABLE.splitlines())

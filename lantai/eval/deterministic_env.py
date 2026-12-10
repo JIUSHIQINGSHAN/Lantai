@@ -82,6 +82,7 @@ def staged_deterministic_env(
 
     patches: list = [
         patch.object(settings, "CHROMADB_PATH", str(chroma_dir)),
+        patch.object(settings, "EMBED_MODEL", "lantai-eval-sha256-3gram-512-v1"),
     ]
     if data_dir is not None:
         db_file = eff_dir / "eval.db"

@@ -15,8 +15,10 @@
 import hashlib
 import time
 
+from sqlalchemy import event, inspect
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import select
+from sqlalchemy.orm import SessionTransaction
+from sqlmodel import Session, select
 
 from lantai.core.ids import new_id
 from lantai.core.logger import logger
@@ -25,7 +27,7 @@ from lantai.core.time import utcnow
 from lantai.llm.client import embed  # 外部依赖：允许 mock
 from lantai.models.enums import MemoryTier
 from lantai.models.tables import MemoryItem
-from lantai.retrieval.hybrid import index_memory_item
+from lantai.retrieval.hybrid import has_memory_item, index_memory_item
 from lantai.security.injection_guard import assert_no_prompt_injection
 from lantai.storage import db
 from lantai.storage.fts import sync_fts
@@ -116,6 +118,7 @@ def create_skill(
     tags: list[str] | None = None,
     principal=None,
     shared_scope: str = "private",
+    session: Session | None = None,
 ) -> dict:
     """显式沉淀 Skill 资产（借鉴腾讯 mem:create-skill）。
 
@@ -130,6 +133,8 @@ def create_skill(
     去重查询同步按归属收窄（票 readside-gaps/20 同款：A 提交与 B 的
     技能 sha256 相同的内容，返回的是 B 的 memory_id）。`principal=None`
     留 NULL，与改动前逐字一致。
+
+    传入 session 时参与调用方事务，不自行提交；向量索引在外层提交成功后同步。
     """
     name = (name or "").strip()
     steps = [str(x).strip() for x in (steps or []) if str(x).strip()]
@@ -138,7 +143,9 @@ def create_skill(
     if not steps:
         return {"ok": False, "error": "steps must be a non-empty list"}
     description = (description or "").strip()
-    content = f"{name}\n{description}\n" + "\n".join(f"{i + 1}. {s}" for i, s in enumerate(steps))
+    content = f"{name}\n{description}\n" + "\n".join(
+        f"{i + 1}. {step}" for i, step in enumerate(steps)
+    )
     # 獬豸（v0.68 票 14）：create-skill 是 MCP 直调 + 自动资产化（crystal 两路）
     # 的单点汇流，name/description/steps 拼出的正文直落 skill MemoryItem 并
     # 全量索引——闸放单点（组合文本与落库正文逐字一致，无第四匹配面）。断言式：
@@ -169,72 +176,197 @@ def create_skill(
             MemoryItem.shared_scope == shared_scope,
         ]
     )
-    with db.get_session() as s:
-        existing = s.exec(
+    if session is not None:
+        return _create_skill_in_session(
+            session,
+            name,
+            description,
+            steps,
+            tags,
+            principal,
+            shared_scope,
+            content,
+            h,
+            tenant_id,
+            user_id,
+            agent_id,
+            federation_id,
+            dedup_scope,
+        )
+    with db.get_session() as owned_session:
+        owned_session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        result = _create_skill_in_session(
+            owned_session,
+            name,
+            description,
+            steps,
+            tags,
+            principal,
+            shared_scope,
+            content,
+            h,
+            tenant_id,
+            user_id,
+            agent_id,
+            federation_id,
+            dedup_scope,
+        )
+        owned_session.commit()
+        return result
+
+
+def _create_skill_in_session(
+    session,
+    name,
+    description,
+    steps,
+    tags,
+    principal,
+    shared_scope,
+    content,
+    digest,
+    tenant_id,
+    user_id,
+    agent_id,
+    federation_id,
+    dedup_scope,
+) -> dict:
+    existing = session.exec(
+        select(MemoryItem).where(
+            MemoryItem.memory_type == "skill",
+            MemoryItem.key == digest,
+            MemoryItem.status == "active",
+            *dedup_scope,
+        )
+    ).first()
+    if existing:
+        result = {"ok": True, "memory_id": existing.id, "dedup": True}
+        _queue_skill_vector(session, existing, result, only_if_missing=True)
+        return result
+    memory = MemoryItem(
+        id=new_id("mem"),
+        memory_type="skill",
+        key=digest,
+        content=content,
+        structure={"name": name, "description": description, "steps": steps},
+        tags=tags or [],
+        lane="general",
+        tier=MemoryTier.LONG_TERM,
+        confidence=1.0,
+        importance=0.5,
+        decay_class="procedural",  # 技能资产常青，永不衰减
+        tenant_id=tenant_id,
+        user_id=user_id,
+        federation_id=federation_id,
+        agent_id=agent_id,
+        shared_scope=shared_scope or "private",
+        valid_from=utcnow(),  # 主张自落库起生效（票 08：模型层默认 None，写入点显式声明）
+    )
+    # SQLite's legacy driver does not BEGIN for a SAVEPOINT. Start the outer
+    # transaction explicitly so releasing the savepoint cannot commit a caller's work.
+    connection = session.connection()
+    if not connection.connection.driver_connection.in_transaction:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+    try:
+        with session.begin_nested():
+            session.add(memory)
+            session.flush()
+            sync_fts(session, memory.id, memory.content)
+    except IntegrityError:
+        existing = session.exec(
             select(MemoryItem).where(
                 MemoryItem.memory_type == "skill",
-                MemoryItem.key == h,
+                MemoryItem.key == digest,
                 MemoryItem.status == "active",
                 *dedup_scope,
             )
         ).first()
-        if existing:
-            return {"ok": True, "memory_id": existing.id, "dedup": True}
-        emb = embed([content])[0]
-        mem = MemoryItem(
-            id=new_id("mem"),
-            memory_type="skill",
-            key=h,
-            content=content,
-            structure={"name": name, "description": description, "steps": steps},
-            tags=tags or [],
-            lane="general",
-            tier=MemoryTier.LONG_TERM,
-            confidence=1.0,
-            importance=0.5,
-            decay_class="procedural",  # 技能资产常青，永不衰减
-            tenant_id=tenant_id,
-            user_id=user_id,
-            federation_id=federation_id,
-            agent_id=agent_id,
-            shared_scope=shared_scope or "private",
-            valid_from=utcnow(),  # 主张自落库起生效（票 08：模型层默认 None，写入点显式声明）
-        )
-        s.add(mem)
+        if existing is None:
+            raise
+        result = {"ok": True, "memory_id": existing.id, "dedup": True}
+        _queue_skill_vector(session, existing, result, only_if_missing=True)
+        return result
+    result = {"ok": True, "memory_id": memory.id, "dedup": False}
+    _queue_skill_vector(session, memory, result)
+    return result
+
+
+def _queue_skill_vector(
+    session: Session, memory: MemoryItem, result: dict, *, only_if_missing: bool = False
+) -> None:
+    """Defer nontransactional indexing until the owning SQLite commit succeeds."""
+    result["vector_synced"] = None
+    jobs = session.info.setdefault("skill_vector_jobs", {})
+    transaction = session.get_nested_transaction() or session.get_transaction()
+    jobs.setdefault(memory.id, []).append((memory, result, only_if_missing, transaction))
+    if not session.info.get("skill_vector_listeners"):
+        event.listen(session, "after_commit", _index_committed_skills)
+        event.listen(session, "after_transaction_end", _discard_uncommitted_skills)
+        event.listen(session, "after_soft_rollback", _discard_rolled_back_skill_vectors)
+        session.info["skill_vector_listeners"] = True
+
+
+def _discard_uncommitted_skills(session: Session, transaction: SessionTransaction) -> None:
+    if transaction.parent is None:
+        session.info.pop("skill_vector_jobs", None)
+
+
+def _discard_rolled_back_skill_vectors(
+    session: Session, previous_transaction: SessionTransaction
+) -> None:
+    jobs = session.info.get("skill_vector_jobs", {})
+    for identifier, entries in list(jobs.items()):
+        survivors = []
+        for entry in entries:
+            transaction = entry[3]
+            while transaction is not None and transaction is not previous_transaction:
+                transaction = transaction.parent
+            if transaction is None:
+                survivors.append(entry)
+        if survivors:
+            jobs[identifier] = survivors
+        else:
+            jobs.pop(identifier)
+
+
+def _index_committed_skills(session: Session) -> None:
+    if session.in_nested_transaction():
+        return
+    jobs = session.info.pop("skill_vector_jobs", {})
+    for entries in jobs.values():
+        memory = entries[-1][0]
+        only_if_missing = all(entry[2] for entry in entries)
         try:
-            s.flush()
-        except IntegrityError:
-            # 票 24 子项 2：并发同技能撞 (memory_type, key, user_id) 部分唯一
-            # 索引——败方回滚重读收敛到胜者那行（与 add_raw_memory 同款，
-            # 不再 500）。寻址不到即真异常，如实上抛。
-            s.rollback()
-            existing = s.exec(
-                select(MemoryItem).where(
-                    MemoryItem.memory_type == "skill",
-                    MemoryItem.key == h,
-                    MemoryItem.status == "active",
-                    *dedup_scope,
+            if inspect(memory).deleted or memory.status != "active":
+                for _, result, _, _ in entries:
+                    result["vector_synced"] = False
+                    result["warnings"] = [
+                        "skill was disabled before commit; vector indexing skipped"
+                    ]
+                continue
+            if not only_if_missing or not has_memory_item(memory.id):
+                index_memory_item(
+                    memory.id,
+                    embed([memory.content])[0],
+                    {
+                        "key": memory.key,
+                        "memory_type": memory.memory_type,
+                        "lane": memory.lane or "general",
+                        "domain": memory.domain or "user",
+                        "shared_scope": memory.shared_scope or "private",
+                        "tenant_id": memory.tenant_id or "",
+                        "federation_id": memory.federation_id or "",
+                        "user_id": memory.user_id or "",
+                        "session_id": memory.session_id or "",
+                        "agent_id": memory.agent_id or "",
+                    },
                 )
-            ).first()
-            if existing is None:
-                raise
-            return {"ok": True, "memory_id": existing.id, "dedup": True}
-        index_memory_item(
-            mem.id,
-            emb,
-            {
-                "key": mem.key,
-                "memory_type": mem.memory_type,
-                "lane": getattr(mem, "lane", "general") or "general",
-                "domain": getattr(mem, "domain", "user") or "user",
-                "shared_scope": getattr(mem, "shared_scope", "private") or "private",
-                "tenant_id": getattr(mem, "tenant_id", "") or "",
-                "federation_id": getattr(mem, "federation_id", "") or "",
-                "user_id": getattr(mem, "user_id", "") or "",
-                "session_id": getattr(mem, "session_id", "") or "",
-                "agent_id": getattr(mem, "agent_id", "") or "",
-            },
-        )
-        sync_fts(s, mem.id, mem.content)
-        s.commit()
-        return {"ok": True, "memory_id": mem.id, "dedup": False}
+            for _, result, _, _ in entries:
+                result["vector_synced"] = True
+        except Exception:
+            logger.exception("skill vector sync failed after commit; retry repairs the index")
+            for _, result, _, _ in entries:
+                result["vector_synced"] = False
+                result["warnings"] = [
+                    "vector sync failed; skill remains searchable via FTS; retry to repair"
+                ]

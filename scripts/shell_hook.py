@@ -305,6 +305,11 @@ def _build_resident_persona() -> str:
     except Exception:
         pass
 
+    # Enabled sealed-core delivery owns this slot exclusively. The legacy reader
+    # cannot bypass its namespace, integrity or complete-slot budget checks.
+    if settings.CORE_PROFILE_INJECTION_ENABLED:
+        return "\n\n".join(sections)
+
     # 3. 核心记忆块 (CoreMemoryBlock)
     try:
         from lantai.services.memory_service import get_core_memory
@@ -361,6 +366,23 @@ def _hook_principal():
     )
 
 
+def _load_resident_context() -> tuple[str, dict | None]:
+    """Load the same verified resident slot for normal and fallback delivery."""
+    resident_persona = _build_resident_persona()
+    core_receipt = None
+    if settings.CORE_PROFILE_INJECTION_ENABLED and settings.CORE_PROFILE_NAMESPACE.strip():
+        from lantai.cognition.context import load_core_profile, render_core_slot
+
+        with db.get_session() as session:
+            selected, core_receipt = load_core_profile(
+                session,
+                principal=_hook_principal(),
+                namespace=settings.CORE_PROFILE_NAMESPACE.strip(),
+            )
+        resident_persona = "\n\n".join(filter(None, [render_core_slot(selected), resident_persona]))
+    return resident_persona, core_receipt
+
+
 def build_context(query: str, session_id: str | None = None) -> dict:
     """查询相关记忆，构建注入上下文。
 
@@ -372,14 +394,17 @@ def build_context(query: str, session_id: str | None = None) -> dict:
 
     返回 {"context": ..., "event_id": ..., "evidence": ...}
     """
-    resident_persona = _build_resident_persona()
+    resident_persona, core_receipt = _load_resident_context()
     _decl = fence_declaration()
 
     def _persona_only() -> dict:
         if not resident_persona:
-            return {}
+            return {"core_profile_receipt": core_receipt} if core_receipt is not None else {}
         parts = [p for p in [_decl, resident_persona] if p]
-        return {"context": "\n\n".join(parts)}
+        out = {"context": "\n\n".join(parts)}
+        if core_receipt is not None:
+            out["core_profile_receipt"] = core_receipt
+        return out
 
     if not query or len(query.strip()) <= settings.SHELL_HOOK_MIN_CHARS:
         return _persona_only()
@@ -599,6 +624,8 @@ def build_context(query: str, session_id: str | None = None) -> dict:
         # 最终组装：声明 → 常驻画像 → 检索记忆（声明先于所有数据段）
         parts = [p for p in [_decl, resident_persona, out.get("context")] if p]
         out["context"] = "\n\n".join(parts) if parts else ""
+        if core_receipt is not None:
+            out["core_profile_receipt"] = core_receipt
 
         if event_id:
             out["event_id"] = event_id
@@ -944,12 +971,14 @@ def _dispatch_one(raw: str) -> dict:
         # D-04（票 `.scratch/v0.65-next-window-2026-11/01`）：超时兜底返回
         # 常驻画像——检索超时不该把"置顶无检索依赖"的画像段一并丢弃。
         def _query_fallback() -> dict:
-            p = _build_resident_persona()
+            p, core_receipt = _load_resident_context()
+            out = {"core_profile_receipt": core_receipt} if core_receipt is not None else {}
             if not p:
-                return {}
+                return out
             decl = fence_declaration()
             parts = [x for x in [decl, p] if x]
-            return {"context": "\n\n".join(parts)}
+            out["context"] = "\n\n".join(parts)
+            return out
 
         # 巡检 2026-11-07 12:00：超时后 worker 仍会跑完并落一条带原话的检索事件，
         # 而兜底响应不带 event_id——宿主既回执不了、也否决不了。就地抹原话置 missed。

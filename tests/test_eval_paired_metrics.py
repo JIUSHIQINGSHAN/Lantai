@@ -1,5 +1,7 @@
 """Hand-calculated paired evidence metrics; no service or model substitutes."""
 
+import pytest
+
 from lantai.eval.paired_metrics import compute_pair_metrics, normalize_frame
 
 
@@ -15,7 +17,7 @@ def test_hand_calculated_metrics_and_missing_coverage():
         {"a": side(True, ["A"]), "b": {"error": "worker failed", "evidence": None}},
     ]
     result = compute_pair_metrics(rows)
-    assert result == {
+    assert {k: v for k, v in result.items() if not k.endswith("_ci")} == {
         "total_pairs": 5,
         "valid_pairs": 4,
         "missing_pairs": 1,
@@ -23,10 +25,13 @@ def test_hand_calculated_metrics_and_missing_coverage():
         "pair_coverage": 0.8,
         "world_coverage": 0.9,
         "pair_acc": 0.25,
+        "low_power": True,
         "one_sided_rate": 0.5,
         "individual_acc": 0.5,
         "same_frame_rate": 0.75,
     }
+    assert result["pair_acc_ci"] == pytest.approx((0.0455873, 0.6993582))
+    assert result["individual_acc_ci"] == pytest.approx((0.125, 0.875))
 
 
 def test_empty_and_all_missing_have_no_accuracy():
@@ -49,3 +54,18 @@ def test_unchanged_default_frame_can_only_get_one_side_right():
     assert metrics["pair_acc"] == 0
     assert metrics["one_sided_rate"] == 1
     assert metrics["same_frame_rate"] == 1
+    assert metrics["pair_acc_ci"] == pytest.approx((0.0, 0.7934507))
+    assert metrics["one_sided_rate_ci"] == pytest.approx((0.2065493, 1.0))
+    assert metrics["same_frame_rate_ci"] == pytest.approx((0.2065493, 1.0))
+
+
+def test_individual_interval_keeps_worlds_in_their_pair():
+    rows = [
+        {"a": {"evidence": [], "correct": True}, "b": {"evidence": [], "correct": True}},
+        {"a": {"evidence": [], "correct": False}, "b": {"evidence": [], "correct": False}},
+    ]
+    metrics = compute_pair_metrics(rows)
+    assert metrics["individual_acc_ci"] == (0.0, 1.0)
+    assert metrics["one_sided_rate_ci"] == (0.0, 0.6576197724933469)
+    assert metrics["same_frame_rate_ci"] == pytest.approx((0.3423802, 1.0))
+    assert metrics["pair_coverage_ci"] == pytest.approx((0.3423802, 1.0))

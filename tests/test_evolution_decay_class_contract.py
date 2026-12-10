@@ -74,6 +74,21 @@ def test_propose_beliefs_stamps_role_decay_class():
     assert proposals[0].decay_class == "semantic"
 
 
+def test_propose_beliefs_mock_score_keeps_evidence_trace():
+    pattern = CognitivePattern(
+        id="pat-mock-score",
+        pattern_type="recurrence",
+        description="发布前必须跑全量测试",
+        source_ids=[],
+        occurrence_count=3,
+        independent_source_count=3,
+        confidence=0.9,
+    )
+    proposals = EvolutionEngine().propose_beliefs([pattern], mock_score=0.95)
+    assert len(proposals) == 1
+    assert proposals[0].promotion_trace["components"]["evidence_quality"] == 0.6
+
+
 def test_propose_rules_stamps_role_decay_class():
     proposals = EvolutionEngine().propose_rules([_belief()], mock_score=0.95)
     assert len(proposals) == 1

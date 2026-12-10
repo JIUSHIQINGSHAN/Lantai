@@ -273,6 +273,7 @@ def decide_crystal(
                 resource_tenant_id=crystal.tenant_id,
             )
         skill_name, trigger_rule = crystal.skill_name, crystal.trigger_rule
+        was_shadow_review = crystal.shadow_state == "pending_review"
     result = None
     if approve:
         steps = [str(x).strip() for x in (steps or []) if str(x).strip()]
@@ -313,6 +314,9 @@ def decide_crystal(
             else:
                 crystal.status = "archived"
                 crystal.decision_reason = reason or ""
+            if was_shadow_review:
+                # 人工裁决只产生私有技能或归档，不再回到自动公共晋升。
+                crystal.shadow_state = "rejected"
             crystal.updated_at = utcnow()
             s.add(crystal)
             s.commit()

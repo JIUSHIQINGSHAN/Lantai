@@ -82,12 +82,18 @@ def delete_document_route(document_id: str, principal=Depends(get_current_user))
     from lantai.models.tables import RawDocument
     from lantai.storage.db import get_session
 
+    document_exists = False
     with get_session() as s:
         doc = s.exec(select(RawDocument).where(RawDocument.id == document_id)).first()
         if doc:
+            document_exists = True
             ensure_can_delete(
                 principal, resource_user_id=doc.user_id, resource_tenant_id=doc.tenant_id
             )
+    if document_exists:
+        from lantai.services.deletion_service import require_preview_for_legacy_delete
+
+        require_preview_for_legacy_delete("document", document_id, principal=principal)
     out = delete_document(document_id, principal=principal)
     if isinstance(out, dict) and out.get("ok") is False:
         reason = str(out.get("reason") or "operation failed")

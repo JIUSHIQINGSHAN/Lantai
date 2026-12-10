@@ -90,6 +90,26 @@ class TestEvaluateWindow:
         assert r["verdict"] == "hold"
         assert r["reason"] == "key_metrics_missing"
 
+    @pytest.mark.parametrize("counts", [(1, 50), (50, 1), (0, 50), (29, 29)])
+    def test_insufficient_samples_hold(self, counts):
+        result = evaluate_window(_base(sample_count=counts[0]), _shadow(sample_count=counts[1]))
+        assert result["verdict"] == "hold"
+        assert result["reason"] == "insufficient_samples"
+
+    def test_all_zero_recall_holds(self):
+        result = evaluate_window(
+            _base(zero_result_rate=1.0, avg_result_count=0),
+            _shadow(zero_result_rate=1.0, avg_result_count=0),
+        )
+        assert result["verdict"] == "hold"
+        assert result["reason"] == "both_zero_recall"
+
+    def test_minimum_sample_boundary_promotes(self):
+        assert (
+            evaluate_window(_base(sample_count=30), _shadow(sample_count=30))["verdict"]
+            == "promote"
+        )
+
     def test_improved_metrics_promotes(self):
         r = evaluate_window(_base(), _shadow(zero_result_rate=0.05, avg_result_count=4.8))
         assert r["verdict"] == "promote"

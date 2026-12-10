@@ -512,7 +512,7 @@ def test_v49_adds_tongpao_fields_and_scoped_crystal_uniqueness_idempotently(tmp_
 
     apply_migrations(conn)
 
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION == 49
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == CURRENT_SCHEMA_VERSION == 50
     assert {"federation_id"}.issubset(_columns(conn, "memoryitem"))
     assert {"federation_id"}.issubset(_columns(conn, "memorycandidate"))
     assert {
@@ -549,7 +549,8 @@ def test_v49_adds_tongpao_fields_and_scoped_crystal_uniqueness_idempotently(tmp_
     assert "ix_skillcrystal_shadow_state" in indexes["skillcrystal"]
     assert {"ix_api_keys_tenant_id", "ix_api_keys_agent_id"}.issubset(indexes["api_keys"])
     tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert {"skillpromotionaudit", "swarm_knowledge_event"}.issubset(tables)
+    assert {"skillpromotionaudit", "skillshadowreport", "swarm_knowledge_event"}.issubset(tables)
+    assert conn.execute("SELECT COUNT(*) FROM skillshadowreport").fetchone() == (0,)
     scoped_indexes = {row[1] for row in conn.execute('PRAGMA index_list("skillcrystal")') if row[2]}
     assert "uq_skillcrystal_scope_name" in scoped_indexes
     conn.execute(

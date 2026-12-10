@@ -9,7 +9,7 @@
 
 from typing import Any
 
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from lantai.cognition.kaogong import KaogongEngine, KaogongResult
 from lantai.models.tables import MemoryItem
@@ -37,11 +37,89 @@ def evaluate_memory_item_grade(memory: MemoryItem) -> dict[str, Any]:
 
 
 def run_kaogong_cycle(
-    session: Session | None = None, principal=None, limit: int = 100
+    session: Session | None = None, principal=None, limit: int = 100, *, dry_run: bool = False
 ) -> dict[str, Any]:
-    """执行一次考功评定周期。"""
+    """Run a cycle or inspect its proposed changes without committing."""
     engine = KaogongEngine(session=session, principal=principal)
-    return engine.run_cycle(limit=limit)
+    if not dry_run:
+        from lantai.core.settings import settings
+
+        if settings.KAOGONG_PAIRED_ACCEPTANCE_ENABLED and principal is not None:
+            if session is None:
+                with db.get_session() as owned_session:
+                    return run_kaogong_cycle(owned_session, principal, limit)
+            return _run_replayed_cycle(session, principal, limit)
+        return engine.run_cycle(limit=limit)
+
+    if session is None:
+        with db.get_session() as owned_session:
+            return run_kaogong_cycle(owned_session, principal, limit, dry_run=True)
+    if principal is None:
+        return {"dry_run": True, "evaluated": 0, "details": [], "skipped_no_principal": True}
+    query = select(MemoryItem).where(MemoryItem.status == "active").order_by(MemoryItem.id)
+    scope = engine._owned_scope()
+    if scope is not None:
+        query = query.where(scope)
+    items = session.exec(query.limit(limit)).all()
+    details = [
+        engine.evaluate_item(item).to_dict()
+        for item in items
+        if engine._check_access(owner_id=item.user_id, tenant_id=item.tenant_id)
+    ]
+    return {"dry_run": True, "evaluated": len(details), "details": details}
+
+
+def _run_replayed_cycle(session: Session, principal, limit: int) -> dict:
+    """Compare an uncommitted proposal on scoped, explicitly used recall receipts."""
+    from lantai.core.acl import viewer_of
+    from lantai.core.logger import logger
+    from lantai.eval.batch_acceptance import paired_acceptance
+    from lantai.models.tables import RetrievalEvent
+    from lantai.retrieval.hybrid import hybrid_search
+
+    if session.new or session.dirty or session.deleted:
+        raise ValueError("批量验收需要没有未提交修改的独立会话")
+    engine = KaogongEngine(session=session, principal=principal)
+    query = (
+        select(RetrievalEvent)
+        .where(
+            RetrievalEvent.user_id == viewer_of(principal),
+            RetrievalEvent.tenant_id == getattr(principal, "tenant_id", None),
+            RetrievalEvent.agent_id == getattr(principal, "agent_id", None),
+            RetrievalEvent.query_text != "",
+            RetrievalEvent.is_system_noise.is_(False),
+        )
+        .order_by(RetrievalEvent.created_at.desc())
+        .limit(30)
+    )
+    events = [event for event in session.exec(query).all() if event.used_ids]
+    if not events:
+        logger.info("考功批量验收：没有可回放且明确用过的查询，沿用既有判定")
+        result = engine.run_cycle(limit=limit)
+        result["batch_acceptance"] = {"accepted": True, "reason": "no_replay_data_legacy_fallback"}
+        return result
+
+    def replay():
+        values = {}
+        for event in events:
+            hits = hybrid_search(
+                event.query_text, session=session, principal=principal, use_rerank=False
+            )
+            ids = {hit["memory"]["id"] for hit in hits}
+            values[event.id] = set(event.used_ids).issubset(ids)
+        return values
+
+    before = [replay(), replay()]
+
+    def validate(_session):
+        result = paired_acceptance(before, [replay(), replay()])
+        if not result["accepted"]:
+            logger.info("kaogong_batch_rejected: %s", result["reason"])
+        return result
+
+    # Validate the actual conditional writes, then commit that same transaction.
+    # A rejection or replay exception rolls back only this cycle's savepoint.
+    return engine.run_cycle(limit=limit, before_commit=validate)
 
 
 def get_kaogong_report(session: Session | None = None, principal=None) -> dict[str, Any]:

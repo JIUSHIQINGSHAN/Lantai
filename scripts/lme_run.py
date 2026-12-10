@@ -21,6 +21,8 @@ v0.25 窗口票 01 修订（覆盖率修复）：
     PYTHONPATH=. python scripts/lme_run.py ingest --n 50    # 灌库（真 embed）
     PYTHONPATH=. python scripts/lme_run.py query --config vector-only
     PYTHONPATH=. python scripts/lme_run.py report
+    PYTHONPATH=. python scripts/lme_run.py query --config vector-only --repeats 3
+    PYTHONPATH=. python scripts/lme_run.py report --repeats 3
 """
 
 import argparse
@@ -39,6 +41,7 @@ if str(ROOT) not in sys.path:
 
 from lantai.eval.longmemeval import (
     aggregate_metrics,
+    aggregate_repeated_metrics,
     assert_prereg_subset,
     config_hash,
     coverage_audit,
@@ -371,6 +374,12 @@ def cmd_ingest(args) -> int:
     return 0
 
 
+def _query_results_path(config: str, suffix: str | None, repeat: int) -> Path:
+    suffix_part = f"-{suffix}" if suffix else ""
+    repeat_part = f"-repeat-{repeat}" if repeat > 1 else ""
+    return OUT / f"results_{config}{suffix_part}{repeat_part}.jsonl"
+
+
 def cmd_query(args) -> int:
     if args.config not in CONFIGS:
         raise SystemExit(f"未知配置 {args.config}，可选：{list(CONFIGS)}")
@@ -384,26 +393,38 @@ def cmd_query(args) -> int:
             "ids": prereg["question_ids"][: args.n],
         }
     )
+    repeats = getattr(args, "repeats", 1)
+    for repeat in range(1, repeats + 1):
+        _query_repeat(args, qs, chash, repeat=repeat, repeats=repeats)
+    return 0
+
+
+def _query_repeat(args, qs: list[dict], chash: str, *, repeat: int, repeats: int) -> None:
     # v0.25 票 01：--suffix 支持修订轮落独立文件（results_<config>-<suffix>.jsonl），
     # 旧轮文件原样保留——修订数字与旧数字并排留证（票据验收 4）。
-    suffix = f"-{args.suffix}" if getattr(args, "suffix", None) else ""
-    out_path = OUT / f"results_{args.config}{suffix}.jsonl"
+    out_path = _query_results_path(args.config, getattr(args, "suffix", None), repeat)
     done_ids = set()
     if out_path.exists():
         for line in out_path.read_text(encoding="utf-8").splitlines():
             try:
-                if json.loads(line).get("config_hash") == chash:
-                    done_ids.add(json.loads(line)["question_id"])
+                record = json.loads(line)
+                if record.get("config_hash") == chash:
+                    done_ids.add(record["question_id"])
             except json.JSONDecodeError:
                 continue
-    records = []
     with out_path.open("a", encoding="utf-8") as f:
         for i, q in enumerate(qs):
             qid = q["question_id"]
             if qid in done_ids:
                 continue
             _status(
-                stage=f"query:{args.config}", done=i, total=len(qs), current=qid, config_hash=chash
+                stage=f"query:{args.config}",
+                done=i,
+                total=len(qs),
+                current=qid,
+                config_hash=chash,
+                repeat=repeat,
+                repeats=repeats,
             )
             proc = _start_server(CONFIGS[args.config], qid)  # 每题独立库 + 本配置权重
             t0 = time.time()
@@ -480,31 +501,52 @@ def cmd_query(args) -> int:
                 rec["config_hash"] = chash
                 f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
                 f.flush()
-                records.append(rec)
                 print(f"[{i + 1}/{len(qs)}] {qid} hit5={rec.get('hit_at_5')}", flush=True)
             finally:
                 _stop_owned_process(proc)
-    _status(stage=f"query:{args.config}", finished=True, config_hash=chash)
-    return 0
+    _status(
+        stage=f"query:{args.config}",
+        finished=True,
+        config_hash=chash,
+        repeat=repeat,
+        repeats=repeats,
+    )
 
 
 def cmd_report(args) -> int:
     # v0.25 票 01：--suffix 修订轮汇总到 summary<suffix>.json，旧 summary.json 原样保留
     suffix = f"{args.suffix}" if getattr(args, "suffix", None) else ""
+    repeats = getattr(args, "repeats", 1)
     summary = {}
     for name in CONFIGS:
-        p = OUT / f"results_{name}{'-' + suffix if suffix else ''}.jsonl"
-        if not p.exists():
+        paths = [_query_results_path(name, suffix, repeat) for repeat in range(1, repeats + 1)]
+        if not any(path.exists() for path in paths):
             continue
-        recs = [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
-        chashes = {r.get("config_hash") for r in recs}
+        runs = []
+        for repeat, path in enumerate(paths, 1):
+            if not path.exists():
+                raise SystemExit(f"{name}: 缺少第 {repeat} 遍结果，拒绝汇总不完整重复评测")
+            recs = [
+                json.loads(line)
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            ids = [record["question_id"] for record in recs]
+            if len(ids) != len(set(ids)):
+                raise SystemExit(f"{name}: 第 {repeat} 遍存在重复题记录（半题/重灌残留），先清理")
+            runs.append(recs)
+        chashes = {record.get("config_hash") for run in runs for record in run}
         if len(chashes) != 1:
             raise SystemExit(f"{name}: config_hash 混杂 {chashes}（防跨配置污染断言失败）")
-        # 聚合前断言每题恰属一个配置（这里=每题一行；重复 id 即脏）
-        ids = [r["question_id"] for r in recs]
-        if len(ids) != len(set(ids)):
-            raise SystemExit(f"{name}: 存在重复题记录（半题/重灌残留），先清理")
-        summary[name] = aggregate_metrics(recs)
+        if repeats == 1:
+            summary[name] = aggregate_metrics(runs[0])
+        else:
+            try:
+                summary[name] = aggregate_repeated_metrics(
+                    [sorted(run, key=lambda record: record["question_id"]) for run in runs]
+                )
+            except ValueError as exc:
+                raise SystemExit(f"{name}: {exc}") from exc
     OUT.mkdir(parents=True, exist_ok=True)
     out_name = f"summary{'-' + suffix if suffix else ''}.json"
     (OUT / out_name).write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -589,11 +631,15 @@ def main(argv=None) -> int:
     qu.add_argument("--config", required=True)
     qu.add_argument("--n", type=int, default=50)
     qu.add_argument("--suffix", default=None, help="修订轮后缀：落 results_<config>-<suffix>.jsonl")
+    qu.add_argument("--repeats", type=int, default=1, help="每个配置重复查询的遍数（默认 1）")
     ve = sub.add_parser("verify")
     ve.add_argument("--n", type=int, default=25)
     re_ = sub.add_parser("report")
     re_.add_argument("--suffix", default=None, help="修订轮后缀：汇总到 summary-<suffix>.json")
+    re_.add_argument("--repeats", type=int, default=1, help="汇总完整重复评测的遍数（默认 1）")
     args = ap.parse_args(argv)
+    if getattr(args, "repeats", 1) < 1:
+        ap.error("--repeats 必须至少为 1")
     OUT.mkdir(parents=True, exist_ok=True)
     _status(stage=args.cmd, started=True)
     try:

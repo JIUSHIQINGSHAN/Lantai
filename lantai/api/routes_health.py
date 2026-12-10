@@ -105,12 +105,19 @@ def health_deep():
     except Exception as e:
         checks["sqlite"] = f"fail: {e}"
 
-    # ChromaDB
+    # ChromaDB and the identity of the vectors already on disk.
+    embedding_identity = None
     try:
         from lantai.storage.vector_store import get_vector_store
 
-        get_vector_store()
+        store = get_vector_store()
         checks["chromadb"] = "ok"
+        if callable(getattr(type(store), "identity_status", None)):
+            embedding_identity = store.identity_status()
+            state = embedding_identity["status"]
+            checks["embedding"] = (
+                "ok" if state == "compatible" else f"fail: embedding identity {state}"
+            )
     except Exception as e:
         checks["chromadb"] = f"fail: {e}"
 
@@ -170,7 +177,7 @@ def health_deep():
         checks["migrations"] = f"fail: {e}"
 
     all_ok = all(v in ("ok", "skipped (no key)") for v in checks.values())
-    return {"ok": all_ok, "checks": checks}
+    return {"ok": all_ok, "checks": checks, "embedding_identity": embedding_identity}
 
 
 @protected_router.get("/stats")

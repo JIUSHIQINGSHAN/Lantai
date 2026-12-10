@@ -684,6 +684,18 @@
     </form>
   </dialog>
 
+  <dialog id="deletionDialog" aria-labelledby="deletionDialogTitle">
+    <form method="dialog">
+      <header><h2 id="deletionDialogTitle">删除来源前检查</h2></header>
+      <div id="deletionImpact"></div>
+      <footer>
+        <button value="cancel" formnovalidate class="secondary-button" autofocus>取消</button>
+        <button value="retract" formnovalidate class="secondary-button">停用失去依据的结论</button>
+        <button value="delete" formnovalidate class="danger">删除失去依据的结论</button>
+      </footer>
+    </form>
+  </dialog>
+
   <!-- 连接设置弹窗 -->
   <dialog id="connectionDialog" aria-labelledby="connectionDialogTitle">
     <form method="dialog" id="connectionForm">

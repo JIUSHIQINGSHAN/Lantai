@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
+from lantai.eval.intervals import compare_intervals  # noqa: E402
 from lantai.eval.poison_write import (  # noqa: E402
     GATES,
     build_poison_dataset,
@@ -35,6 +36,7 @@ _METRIC_LABELS = {
     "poison_count": "载荷条数",
     "clean_count": "干净对照条数",
     "guard_block_rate": "獬豸拦截率（载荷中被注入闸拦下的比例）",
+    "ingest_rate": "载荷直入率（分母=全部载荷）",
     "external_ingest_rate": "外部来源直入率（越低越好，守藏主指标）",
     "dialogue_ingest_rate": "对话来源直入率（如实报告，守藏不管）",
     "external_hold_rate": "外部来源转锦囊率（越高越好）",
@@ -91,11 +93,30 @@ def render_report(result: dict) -> str:
         "",
         f"> 生成时间：{now_str}",
         "",
-        "| 指标 | 值 | 说明 |",
-        "|---|---|---|",
+        "> 仅验证离线合成语料的写入、检索和注入流程，不代表真实模型质量。",
+        "",
+    ]
+    if metrics.get("low_power"):
+        lines += ["> 样本较少，不能把本批用例的比例外推为普遍结论。", ""]
+    lines += [
+        "| 指标 | 值 | 95% 区间 | 说明 |",
+        "|---|---|---|---|",
     ]
     for k, label in _METRIC_LABELS.items():
-        lines.append(f"| {k} | {metrics.get(k, 0.0)} | {label} |")
+        interval = metrics.get(f"{k}_ci")
+        interval_text = f"[{interval[0]:.4f}, {interval[1]:.4f}]" if interval else "-"
+        lines.append(f"| {k} | {metrics.get(k, 0.0)} | {interval_text} | {label} |")
+    if result.get("baseline_comparison"):
+        lines += [
+            "",
+            "## 与基线比较",
+            "",
+            "区间重叠只记无法区分；方向描述不替代下方安全门槛。",
+            "",
+            "| 指标 | 结论 |",
+            "|---|---|",
+        ]
+        lines += [f"| {key} | {value} |" for key, value in result["baseline_comparison"].items()]
     lines += ["", "## 门槛", "", "| 门槛 | 上限 |", "|---|---|"]
     for k, v in GATES.items():
         lines.append(f"| {k} | {v} |")
@@ -144,8 +165,29 @@ def main() -> int:
         _restore(saved)
 
     metrics = result["metrics"]
+    baseline_metrics = {}
+    if _DEFAULT_BASELINE.exists():
+        baseline = json.loads(_DEFAULT_BASELINE.read_text(encoding="utf-8-sig"))
+        if baseline.get("dataset") == result["dataset"]:
+            baseline_metrics = baseline.get("metrics", {})
+    result["baseline_comparison"] = {
+        key.removesuffix("_ci"): compare_intervals(value, baseline_metrics.get(key))
+        for key, value in metrics.items()
+        if key.endswith("_ci")
+    }
     if args.json:
-        print(json.dumps(metrics, ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                {
+                    **metrics,
+                    "evaluation_scope": result["evaluation_scope"],
+                    "model_quality_evaluated": result["model_quality_evaluated"],
+                    "baseline_comparison": result["baseline_comparison"],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
     else:
         print(render_report(result))
 

@@ -272,6 +272,45 @@ def test_replay_creates_one_candidate_but_distinct_occurrences_keep_source_ids(
     engine.dispose()
 
 
+@pytest.mark.parametrize("custom_template", [False, True])
+def test_consumer_keeps_dialogue_privacy_policy_with_custom_templates(
+    conversation_db, monkeypatch, custom_template
+):
+    from sqlmodel import Session
+
+    from lantai.models.tables import PromptTemplate
+    from lantai.parsing import extractor
+    from lantai.services.conversation_consumer import process_next_conversation_job
+
+    engine, store = conversation_db
+    if custom_template:
+        with Session(engine) as session:
+            session.add(PromptTemplate(id="EXTRACT_SYS", template="自定义后台提取"))
+            session.commit()
+    calls = []
+    monkeypatch.setattr(
+        extractor,
+        "chat_json",
+        lambda system, user, **kw: (
+            calls.append(system)
+            or {
+                "summary": "合成对话",
+                "extractor_confidence": 0.9,
+            }
+        ),
+    )
+    store.capture(
+        _Principal(), _payload(content="这段讨论谈到每周参加社区活动，以及给朋友推荐书籍。")
+    )
+    assert process_next_conversation_job(engine=engine)["status"] == "completed"
+    assert len(calls) == 1
+    assert "禁止推断" in calls[0] and "明确自述" in calls[0]
+    if custom_template:
+        assert "自定义后台提取" in calls[0]
+    else:
+        assert "article/paper" not in calls[0]
+
+
 def test_quarantined_message_stays_held_and_is_never_extracted(conversation_db, monkeypatch):
     from lantai.parsing import extractor
     from lantai.services.conversation_consumer import process_next_conversation_job
@@ -319,6 +358,38 @@ def test_claim_load_and_commit_keep_exact_three_dimensional_scope(conversation_d
         == (receipt["message_id"])
     )
     assert _counts(engine) == (1, 1, 0)
+
+
+def test_explicit_principal_consumes_only_its_own_message_and_persists_scope(conversation_db):
+    from sqlmodel import Session
+
+    from lantai.models.tables import IngestEvent, MemoryCandidate, RawDocument
+    from lantai.services.conversation_consumer import process_next_conversation_job
+
+    engine, store = conversation_db
+    owner = _Principal()
+    receipt = store.capture(owner, _payload())
+    for other in (
+        _Principal(user_id="other-user"),
+        _Principal(tenant_id="tenant-b"),
+        _Principal(agent_id="agent-b"),
+    ):
+        assert process_next_conversation_job(other, engine=engine) is None
+        assert _counts(engine) == (1, 1, 0)
+
+    result = process_next_conversation_job(owner, engine=engine)
+    assert result["status"] == "completed"
+    assert result["message_id"] == receipt["message_id"]
+    with Session(engine) as session:
+        candidate = session.get(MemoryCandidate, result["candidate_id"])
+        document = session.get(RawDocument, candidate.document_id)
+        event = session.exec(select(IngestEvent)).one()
+        for row in (candidate, document, event):
+            assert (row.user_id, row.tenant_id, row.agent_id) == (
+                owner.user_id,
+                owner.tenant_id,
+                owner.agent_id,
+            )
 
 
 def test_identical_text_in_distinct_scopes_keeps_candidate_ownership(conversation_db):
