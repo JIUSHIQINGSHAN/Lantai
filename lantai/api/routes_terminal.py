@@ -338,6 +338,16 @@ def update_memory(memory_id: str, req: MemoryUpdateReq, principal=Depends(get_cu
 
 def _delete_memory_impl(memory_id: str, principal, *, require_preview: bool = False):
     """删除单条记忆（含归属校验，P0 票04；笔削：同步结果如实回报 + 无正文审计，ADR-0047）"""
+    if require_preview:
+        from lantai.services.deletion_service import delete_unaffected_source
+
+        result = delete_unaffected_source("memory", memory_id, principal=principal)
+        return {
+            "ok": result["ok"],
+            "fts_removed": True,
+            "vector_removed": memory_id not in result["vector_cleanup_pending"],
+            "warnings": result["warnings"],
+        }
     session, conn = get_db_conn()
     try:
         from lantai.core.acl import ensure_can_delete
@@ -351,10 +361,6 @@ def _delete_memory_impl(memory_id: str, principal, *, require_preview: bool = Fa
         ensure_can_delete(
             principal, resource_user_id=m.user_id, resource_tenant_id=m.tenant_id, lane=m.lane
         )
-        if require_preview:
-            from lantai.services.deletion_service import require_preview_for_legacy_delete
-
-            require_preview_for_legacy_delete("memory", memory_id, principal=principal)
         warnings: list[str] = []
         try:
             sync_fts(session, memory_id, None)

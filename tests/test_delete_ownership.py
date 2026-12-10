@@ -1,7 +1,7 @@
 """删除路由归属校验（P0 票04）测试：真 DB + 真 HTTP，不 mock 内部逻辑。
 
 覆盖：非归属 403（资源原样）、归属成功、admin 跨归属成功、lane 越权 403、
-无归属资源（历史行 user_id 为空）非 admin 可删（只受 lane 约束）。
+无归属资源（历史行 user_id 为空）HTTP 删除拒绝自动认领，管理员可明确处置。
 """
 
 import pytest
@@ -109,14 +109,19 @@ class TestTerminalMemoryDelete:
         finally:
             _teardown_override()
 
-    def test_unowned_resource_deletable_by_non_admin(self, env):
-        """历史行无 user_id：不视为越权，非 admin 可删（lane 约束仍生效）。"""
+    def test_unowned_resource_requires_admin_and_remains_intact(self, env):
+        """The destructive HTTP flow cannot infer ownership for a legacy row."""
         engine, client = env
         _add_memory(engine, id="mem_legacy", user_id=None)
         try:
             _override(client, _principal(user_id="u1"))
             resp = client.delete("/terminal/memory/mem_legacy")
+            assert resp.status_code == 403, resp.text
+            assert _memory_exists(engine, "mem_legacy")
+            _override(client, _principal(user_id="boss", role="admin"))
+            resp = client.delete("/terminal/memory/mem_legacy")
             assert resp.status_code == 200, resp.text
+            assert not _memory_exists(engine, "mem_legacy")
         finally:
             _teardown_override()
 

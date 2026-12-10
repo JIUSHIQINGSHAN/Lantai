@@ -202,7 +202,7 @@ def delete_message(
     store: MessageStore = Depends(get_message_store),
 ) -> dict:
     """Clear the body and preserve the identity used to reject old replays."""
-    from lantai.services.deletion_service import require_preview_for_legacy_delete
+    from lantai.services.deletion_service import delete_unaffected_source
 
     # Resolve visibility through the same store/engine first.  This keeps a
     # foreign message indistinguishable from a missing one and avoids asking
@@ -216,10 +216,10 @@ def delete_message(
     from sqlalchemy import inspect
 
     if inspect(store._engine).has_table("memoryitem"):
-        require_preview_for_legacy_delete(
-            "message", message_id, principal=principal, engine=store._engine
-        )
-    message = store.delete(principal, message_id)
+        delete_unaffected_source("message", message_id, principal=principal, engine=store._engine)
+        message = store.get(principal, message_id)
+    else:
+        message = store.delete(principal, message_id)
     if message is None:
         raise HTTPException(404, "Conversation message not found")
     return message

@@ -182,7 +182,7 @@ def _preview(session, kind: str, source_id: str, principal) -> dict:
     edges = session.exec(select(MemoryEdge)).all()
     for edge in edges:
         if (
-            edge.relation in {"supports", "refines", "derived_from"}
+            edge.relation in {"supports", "refines", "derived_from", "extract"}
             and edge.target_memory_id in sources
         ):
             sources[edge.target_memory_id].add(edge.source_memory_id)
@@ -363,8 +363,40 @@ def require_preview_for_legacy_delete(kind: str, source_id: str, *, principal, e
     return preview
 
 
+def delete_unaffected_source(kind: str, source_id: str, *, principal, engine=None) -> dict:
+    """Bind a legacy route's empty impact preview to the locked deletion."""
+    preview = require_preview_for_legacy_delete(kind, source_id, principal=principal, engine=engine)
+    try:
+        return apply_deletion(
+            kind,
+            source_id,
+            action="delete",
+            preview_token=preview["preview_token"],
+            principal=principal,
+            confirm=True,
+            engine=engine,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            409,
+            detail={
+                "message": str(exc),
+                "preview_endpoint": "/deletions/preview",
+                "source_kind": kind,
+                "source_id": source_id,
+            },
+        ) from exc
+
+
 def apply_deletion(
-    kind: str, source_id: str, *, action: str, preview_token: str, principal, confirm: bool = False
+    kind: str,
+    source_id: str,
+    *,
+    action: str,
+    preview_token: str,
+    principal,
+    confirm: bool = False,
+    engine=None,
 ) -> dict:
     """Delete the source and dispose derivatives in one SQLite transaction."""
     if confirm is not True:
@@ -379,7 +411,8 @@ def apply_deletion(
 
     deleted, retracted, preserved = [], [], []
     vector_ids = set()
-    with db.get_session() as session:
+    session_factory = (lambda: db.get_session()) if engine is None else lambda: db.Session(engine)
+    with session_factory() as session:
         session.connection().exec_driver_sql("BEGIN IMMEDIATE")
         preview = _preview(session, kind, source_id, principal)
         if not preview_token or preview_token != preview["preview_token"]:
