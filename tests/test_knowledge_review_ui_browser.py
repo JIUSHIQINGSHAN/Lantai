@@ -46,6 +46,22 @@ async def settle(page):
     await page.js("new Promise(resolve => setTimeout(resolve, 150))")
 
 
+def test_review_browser_discovers_cached_headless_shell(tmp_path, monkeypatch):
+    monkeypatch.delenv("LANTAI_TEST_CHROMIUM", raising=False)
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path))
+    monkeypatch.setattr("tests.support.ui_browser.sys.platform", "win32")
+    monkeypatch.setattr("tests.support.ui_browser.shutil.which", lambda _name: None)
+    executable = (
+        tmp_path
+        / "chromium_headless_shell-1243"
+        / "chrome-headless-shell-win64"
+        / "chrome-headless-shell.exe"
+    )
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+    assert browser_path() == str(executable)
+
+
 async def test_knowledge_candidate_list_evidence_and_batch(tmp_path, chromium_executable):
     with review_server() as (url, scenario):
         async with review_browser(tmp_path, url, chromium_executable) as page:
