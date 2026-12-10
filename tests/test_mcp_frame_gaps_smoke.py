@@ -62,28 +62,38 @@ def test_crystal_promote_frame_promotes_eligible_crystal(param_env, monkeypatch)
     """crystal_promote 帧：合格结晶真晋升——status=promoted + 公共殿堂资产 + leads_to 边。"""
     from sqlmodel import select
 
+    from lantai.cognition.tongpao import CrystalDraft, TongpaoEngine
+    from lantai.core.acl import Principal
     from lantai.core.settings import settings
     from lantai.models.tables import MemoryEdge, MemoryItem, SkillCrystal
 
     session_factory, _ = param_env
-    crystal_id = "crystal-frame-smoke-01"
-    with session_factory() as s:
-        s.add(
-            SkillCrystal(
-                id=crystal_id,
-                user_id="crystal-frame-smoke",
-                tenant_id="tenant-frame-smoke",
-                agent_id="agent-frame-smoke",
-                federation_id="fed-frame-smoke",
-                skill_name="帧驱动晋升冒烟技能",
-                procedure="第一步：校验\n第二步：晋升",
-                success_count=3,
-                replica_agent_ids=["agent-frame-smoke", "agent-peer-frame"],
-                shadow_state="observing",
-                status="observing",
+    principal = Principal(
+        user_id="crystal-frame-smoke",
+        tenant_id="tenant-frame-smoke",
+        agent_id="agent-frame-smoke",
+        federation_id="fed-frame-smoke",
+    )
+    engine = TongpaoEngine(principal=principal)
+    crystal_id = engine.register_crystal(
+        CrystalDraft("帧驱动晋升冒烟技能", "发布前", ["第一步：校验", "第二步：晋升"], 1, 0)
+    )
+    version = engine.evaluate_crystal(crystal_id)["verification_hash"]
+    for index, actor in enumerate(("agent-frame-smoke", "agent-peer-frame", "agent-frame-smoke")):
+        TongpaoEngine(
+            principal=Principal(
+                user_id=principal.user_id,
+                tenant_id=principal.tenant_id,
+                agent_id=actor,
+                federation_id=principal.federation_id,
             )
+        ).record_shadow_result(
+            crystal_id,
+            agent_id=actor,
+            success=True,
+            verification_hash=version,
+            execution_id=f"frame-smoke-{index}",
         )
-        s.commit()
 
     monkeypatch.setattr(
         settings,

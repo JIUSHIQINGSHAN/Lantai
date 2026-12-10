@@ -161,6 +161,11 @@ class Settings(BaseSettings):
     # 探颐并陈（Surfacing Disagreement / ADR-0037）：认知上下文是否并陈未决冲突与上限
     COGNITION_CONFLICTS_SURFACING_ENABLED: bool = True
     COGNITION_CONFLICTS_MAX_IN_CONTEXT: int = 3
+    # Verified sealed core blocks are opt-in; the complete slot (UTF-8 bytes)
+    # uses a conservative token upper bound and never displaces recall items.
+    CORE_PROFILE_INJECTION_ENABLED: bool = False
+    CORE_PROFILE_MAX_TOKENS: int = 512
+    CORE_PROFILE_NAMESPACE: str = ""
 
     # 新颖度判定参数（ADR-0002 零硬编码）
     GATE_NOVELTY_THRESHOLD: float = 0.15  # 语义高度重叠阈值
@@ -205,6 +210,8 @@ class Settings(BaseSettings):
     FEATURE_WIKI: bool = True  # v0.7 已发布的分类树（挂载树/目录树依赖）；关闭则 404
     FEATURE_VISION: bool = False
     FEATURE_KAOGONG: bool = False
+    KAOGONG_PAIRED_ACCEPTANCE_ENABLED: bool = False
+    SKILL_SHADOW_REPORT_RETENTION_DAYS: int = 180  # terminal/orphan receipts only
     FEATURE_SCENES: bool = False
     FEATURE_TERMINAL: bool = True  # 认知终端是控制台核心视图（图谱/对话/笔削）；关闭则终端页全 404
     FEATURE_WORK_ITEMS: bool = True  # 案牍审阅是控制台主工作区；关闭则四个分区全 404

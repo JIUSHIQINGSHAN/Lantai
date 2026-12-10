@@ -1,8 +1,77 @@
 import { api } from './api.js';
+import { showToast } from './dom.js';
 
 const $ = selector => document.querySelector(selector);
 let graph = null;
 let chatAbort = null;
+
+function chooseDeletionAction(preview) {
+  const dialog = $('#deletionDialog');
+  const impact = $('#deletionImpact');
+  if (!dialog || !impact || dialog.open) return Promise.resolve('');
+  const blocked = preview.blocked || Boolean(preview.blockers?.length);
+  for (const button of dialog.querySelectorAll('[value=retract], [value=delete]')) {
+    button.disabled = blocked;
+  }
+
+  const paragraph = (text, className = '') => {
+    const value = document.createElement('p');
+    value.className = className;
+    value.textContent = text;
+    return value;
+  };
+  impact.replaceChildren(
+    paragraph(blocked ? '暂不能删除：关联副本的归属或独立来源需要先核清。' : '确认后会删除这条来源。选择如何处理失去依据的结论。'),
+    paragraph('有明确独立依据的结论会保留；来源混合或不明的结论会停用待复核。', 'muted'),
+  );
+
+  if (preview.affected.length) {
+    const list = document.createElement('ul');
+    for (const row of preview.affected) {
+      const item = document.createElement('li');
+      const rule = row.disposition === 'independently_supported'
+        ? '有独立依据，将保留'
+        : row.disposition === 'review_required'
+          ? '来源混合或不明，将停用待复核'
+          : '仅依赖这条来源，按下方选择处理';
+      item.append(paragraph(row.content || '（无正文）'), paragraph(rule, 'muted'));
+      list.append(item);
+    }
+    impact.append(list);
+  } else {
+    impact.append(paragraph('没有受影响的衍生结论。', 'muted'));
+  }
+
+  const kinds = {document: '原文副本', candidate: '待审候选', chunk: '原文分块', proposal: '修改提案', evidence: '依据副本'};
+  const reasons = {owner_unknown: '归属尚未核清', owner_mismatch: '属于其他身份', shared_source: '还关联其他来源'};
+  if (preview.artifacts?.length) {
+    const list = document.createElement('ul');
+    for (const row of preview.artifacts) {
+      const item = document.createElement('li');
+      const action = row.disposition === 'blocked'
+        ? `暂不能清理：${reasons[row.reason] || '需要先复核'}`
+        : row.disposition === 'invalidate' ? '将作废并清空正文' : '将一并删除';
+      item.append(paragraph(`${kinds[row.kind] || '关联记录'}：${row.id}`), paragraph(action, 'muted'));
+      list.append(item);
+    }
+    impact.append(list);
+  }
+  if (blocked) {
+    for (const row of preview.blockers || []) {
+      impact.append(paragraph(`${kinds[row.kind] || '关联记录'}：${reasons[row.reason] || '需要先复核'}`));
+    }
+  }
+
+  dialog.returnValue = '';
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => {
+      const action = !blocked && ['retract', 'delete'].includes(dialog.returnValue) ? dialog.returnValue : '';
+      dialog.returnValue = '';
+      resolve(action);
+    }, {once: true});
+    dialog.showModal();
+  });
+}
 
 export function initTerminal() {
   $('#terminalSendBtn')?.addEventListener('click', sendTerminalChat);
@@ -267,16 +336,28 @@ class MemoryGraph {
     $('#neDeleteBtn')?.addEventListener('click', async () => {
       const id = $('#neId')?.value;
       if (!id) return;
-      if (!confirm('确定删除此记忆？')) return;
       try {
-        await api(`/terminal/memory/${id}`, { method: 'DELETE' });
-        this.nodes = this.nodes.filter(n => n.id !== id);
-        this.links = this.links.filter(l => (l.source.id || l.source) !== id && (l.target.id || l.target) !== id);
+        const preview = await api('/deletions/preview', {
+          method: 'POST', body: JSON.stringify({source_kind: 'memory', source_id: id}),
+        });
+        const action = await chooseDeletionAction(preview);
+        if (!action) return;
+        const result = await api('/deletions/apply', {
+          method: 'POST',
+          body: JSON.stringify({
+            source_kind: 'memory', source_id: id, action,
+            preview_token: preview.preview_token, confirm: true,
+          }),
+        });
+        const removed = new Set([id, ...(result.deleted || []), ...(result.retracted || [])]);
+        this.nodes = this.nodes.filter(n => !removed.has(n.id));
+        this.links = this.links.filter(l => !removed.has(l.source.id || l.source) && !removed.has(l.target.id || l.target));
         this.updateView();
         const ed = $('#nodeEditor');
         if (ed) ed.hidden = true;
+        showToast(result.warnings?.length ? '处置完成，向量清理待重试' : '来源与受影响结论已按规则处理');
       } catch (err) {
-        alert('删除失败: ' + err.message);
+        showToast(err.status === 409 ? '记录已变化，请重新检查后再删除' : '删除失败: ' + err.message);
       }
     });
 

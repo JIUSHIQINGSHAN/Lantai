@@ -84,6 +84,11 @@ def evaluate_window(
             "signals": signals,
         }
 
+    if min(base_samples, shadow_samples) < 30:
+        return {"verdict": "hold", "reason": "insufficient_samples", "signals": signals}
+    if base_zero == 1 and shadow_zero == 1:
+        return {"verdict": "hold", "reason": "both_zero_recall", "signals": signals}
+
     return {
         "verdict": "promote",
         "reason": "all_guardrails_passed",

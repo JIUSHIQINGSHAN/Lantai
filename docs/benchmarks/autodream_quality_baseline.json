@@ -1,8 +1,14 @@
 {
   "corpus_version": "autodream-zh-v1",
+  "evaluation_scope": "offline_synthetic_rule_quality",
+  "model_quality_evaluated": false,
   "tokenizer": "jieba-0.42.1",
   "sample_count": 38,
   "baseline": {
+    "bad_merge_rate_ci": [0.14164643854782039, 0.5559564416525933],
+    "conflict_leak_rate_ci": [0.5655175352168251, 1.0],
+    "recall_of_true_clusters_ci": [0.45258896910698887, 0.9367748928821533],
+    "low_power": true,
     "bad_merge_rate": 0.3125,
     "bad_merge_count": 5,
     "cluster_count": 16,
@@ -365,6 +371,10 @@
     ]
   },
   "current": {
+    "bad_merge_rate_ci": [0.012722215247890939, 0.31468704424151117],
+    "conflict_leak_rate_ci": [0.0, 0.43448246478317476],
+    "recall_of_true_clusters_ci": [0.7008549515804559, 1.0],
+    "low_power": true,
     "bad_merge_rate": 0.0714,
     "bad_merge_count": 1,
     "cluster_count": 14,
@@ -635,5 +645,10 @@
         "applied_at": null
       }
     ]
+  },
+  "comparison": {
+    "bad_merge_rate": "无法区分",
+    "conflict_leak_rate": "下降",
+    "recall_of_true_clusters": "无法区分"
   }
 }

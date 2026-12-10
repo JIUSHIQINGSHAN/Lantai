@@ -1,3 +1,5 @@
+import pytest
+
 from lantai.security.secret_guard import find_secret_shapes, redact_secret_text
 
 
@@ -56,3 +58,23 @@ def test_redacts_url_password_and_credential_assignment():
     assert "Hunter2pass" not in redacted
     assert "postgres://app:<redacted:url_password>@db.local:5432/lantai" in redacted
     assert "DB_PASSWORD=<redacted:credential_assignment>" in redacted
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["PASSWORD", "PASSWD", "TOKEN", "SECRET", "API_KEY", "PRIVATE_KEY", "ACCESS_KEY", "token"],
+)
+def test_redacts_bare_credential_assignment(name):
+    text = f"正常备注 {name}=synthetic-canary 保留备注"
+
+    assert find_secret_shapes(text) == ["credential_assignment"]
+    assert redact_secret_text(text, enabled=True) == (
+        f"正常备注 {name}=<redacted:credential_assignment> 保留备注"
+    )
+    assert redact_secret_text(text, enabled=False) == text
+
+
+def test_redaction_preserves_assignment_name_when_value_repeats_it():
+    assert redact_secret_text("PASSWORD=PASSWORD", enabled=True) == (
+        "PASSWORD=<redacted:credential_assignment>"
+    )

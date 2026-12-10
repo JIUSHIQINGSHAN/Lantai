@@ -10,7 +10,6 @@ import asyncio
 import copy
 import json
 import os
-import shutil
 import socket
 import threading
 from contextlib import asynccontextmanager, contextmanager
@@ -20,6 +19,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from websockets import connect
 
+from tests.support.ui_browser import chromium_executable
+
 UI = Path(__file__).resolve().parents[2] / "lantai" / "api" / "ui"
 CONTENT = '<img src=x onerror="window.injected=true">知识候选正文'
 READY_ID = "knowledge_candidate:mem_ready"
@@ -27,16 +28,12 @@ EMPTY_ID = "knowledge_candidate:mem_empty"
 
 
 def browser_path():
-    configured = os.environ.get("LANTAI_TEST_CHROMIUM")
-    if configured:
-        if not Path(configured).is_file():
-            raise RuntimeError("LANTAI_TEST_CHROMIUM must name a Chromium executable")
-        return configured
-    for name in ("chromium", "chromium-browser", "google-chrome", "chrome"):
-        if path := shutil.which(name):
-            return path
-    path = Path("C:/Program Files/Google/Chrome/Application/chrome.exe")
-    return str(path) if path.is_file() else None
+    if os.environ.get("LANTAI_TEST_CHROMIUM"):
+        return chromium_executable()
+    try:
+        return chromium_executable()
+    except RuntimeError:
+        return None
 
 
 def item(source_id, kind="knowledge_candidate"):
@@ -392,7 +389,8 @@ async def review_browser(tmp_path, url, executable, width=1440):
         "--no-sandbox",
         "--disable-gpu",
         "--disable-background-networking",
-        "--no-proxy-server",
+        # Keep the insecure test hostname local even with a system proxy configured.
+        "--proxy-server=direct://",
         # A local DNS alias gives a real insecure HTTP context (loopback is secure).
         "--host-resolver-rules=MAP review.lantai.test 127.0.0.1",
         "--remote-debugging-port=0",

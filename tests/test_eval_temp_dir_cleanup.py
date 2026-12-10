@@ -25,7 +25,6 @@
 也绝不删 temp 根以外的路径——scripts/run_e1_e2_formal.py:174 就依赖调用方目录留存为跑测证据。
 """
 
-import inspect
 import os
 import tempfile
 import time
@@ -75,11 +74,14 @@ def _make_aged(name: str, age_seconds: float) -> Path:
 # ── 1. run_offline_eval：正常路径必须零残留 ──────────────────────────────
 
 
-def test_run_offline_eval_reclaims_its_own_temp_dir():
+@pytest.mark.parametrize("repeats", [1, 3])
+def test_run_offline_eval_reclaims_its_own_temp_dir(repeats):
     before = _dirs_with(FQ_PREFIX)
-    result = run_offline_eval(MINIMAL_DATASET)
+    result = run_offline_eval(MINIMAL_DATASET, repeats=repeats)
     # 前提检查：评测真的跑了（不 mock 内部计算，只替外部 embed/向量/意图面）
-    assert result["metrics"]["sample_count"] > 0, result["metrics"]
+    runs = result.get("repeat_runs", [result])
+    assert len(runs) == repeats
+    assert all(run["metrics"]["sample_count"] > 0 for run in runs), runs
     assert _dirs_with(FQ_PREFIX) - before == set(), "run_offline_eval 在 %TEMP% 留下临时目录"
 
 
@@ -93,6 +95,31 @@ def test_run_offline_eval_reclaims_temp_dir_when_inner_eval_fails():
         ):
             run_offline_eval(MINIMAL_DATASET)
     assert _dirs_with(FQ_PREFIX) - before == set(), "异常路径泄漏临时目录"
+
+
+def test_run_offline_eval_reclaims_completed_and_failing_repeat_dirs(monkeypatch):
+    """A later database setup failure must clean its directory after earlier real runs."""
+    from sqlalchemy.engine import make_url
+
+    from lantai.eval import offline
+
+    before = _dirs_with(FQ_PREFIX)
+    create_engine = offline.create_engine
+    allocated = []
+
+    def fail_second_database(url, *args, **kwargs):
+        allocated.append(Path(make_url(url).database).parent)
+        if len(allocated) == 2:
+            assert not allocated[0].exists(), "完成的前轮必须先回收再开启下一轮"
+            raise RuntimeError("second database setup failed")
+        return create_engine(url, *args, **kwargs)
+
+    monkeypatch.setattr(offline, "create_engine", fail_second_database)
+    with pytest.raises(RuntimeError, match="second database setup failed"):
+        run_offline_eval(MINIMAL_DATASET, repeats=3)
+    assert len(allocated) == len(set(allocated)) == 2
+    assert all(not directory.exists() for directory in allocated)
+    assert _dirs_with(FQ_PREFIX) - before == set(), "后轮建库失败留下临时目录"
 
 
 # ── 2. staged_deterministic_env：自建目录必须回收 ────────────────────────
@@ -189,15 +216,22 @@ def test_new_temp_dir_only_accepts_registered_prefixes():
         temp_paths.new_temp_dir("some-other-thing-")
 
 
-def test_production_sites_allocate_via_reclaiming_helper():
-    """接线检查：两个泄漏点必须走 temp_paths（否则机制绿了病灶还活着）。"""
-    src_offline = inspect.getsource(run_offline_eval)
-    src_staged = inspect.getsource(staged_deterministic_env)
-    assert "temp_paths.new_temp_dir(" in src_offline, "offline 未接回收器"
-    assert "temp_paths.new_temp_dir(" in src_staged, "staged_env 未接回收器"
-    assert "mkdtemp(" not in src_offline and "mkdtemp(" not in src_staged
-    assert "temp_paths.reclaim(" in src_offline
-    assert "temp_paths.reclaim(" in src_staged
+@pytest.mark.parametrize("prefix", [FQ_PREFIX, STAGED_PREFIX])
+def test_production_sites_reclaim_stale_dirs_before_allocation(prefix):
+    """Both real entry points must retain the allocator's stale cleanup behavior."""
+    aged = _make_aged(f"{prefix}wiring-probe", temp_paths.STALE_TEMP_DIR_SECONDS + 600)
+    before = _dirs_with(prefix)
+    try:
+        if prefix == FQ_PREFIX:
+            result = run_offline_eval(MINIMAL_DATASET)
+            assert result["metrics"]["sample_count"] > 0
+        else:
+            with staged_deterministic_env() as captor:
+                assert captor.records == []
+        assert not aged.exists(), "生产评测入口绕过了分配前的超龄回收"
+        assert _dirs_with(prefix) - before == set(), "生产评测入口留下新建临时目录"
+    finally:
+        _rmtree_quiet(aged)
 
 
 def _rmtree_quiet(path: Path) -> None:

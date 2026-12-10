@@ -62,14 +62,16 @@ def process_next_conversation_job(
 
     try:
         from lantai.ingestion.dialogue import persist_prepared_dialogue, prepare_dialogue
-        from lantai.llm.prompts import EXTRACT_SYS, EXTRACT_USER_TEMPLATE
+        from lantai.llm.prompts import DIALOGUE_EXTRACT_SYS, DIALOGUE_EXTRACT_USER_TEMPLATE
         from lantai.services.prompt_service import get_prompt
 
         with Session(database_engine) as prompt_session:
             prompt_overrides = {
-                "EXTRACT_SYS": get_prompt("EXTRACT_SYS", EXTRACT_SYS, session=prompt_session),
+                "EXTRACT_SYS": get_prompt(
+                    "EXTRACT_SYS", DIALOGUE_EXTRACT_SYS, session=prompt_session
+                ),
                 "EXTRACT_USER_TEMPLATE": get_prompt(
-                    "EXTRACT_USER_TEMPLATE", EXTRACT_USER_TEMPLATE, session=prompt_session
+                    "EXTRACT_USER_TEMPLATE", DIALOGUE_EXTRACT_USER_TEMPLATE, session=prompt_session
                 ),
             }
 
@@ -87,9 +89,9 @@ def process_next_conversation_job(
             event = IngestEvent(
                 id=new_id("ing"),
                 channel="dialogue",
-                user_id=claim["user_id"],
-                tenant_id=claim["tenant_id"] or None,
-                agent_id=claim["agent_id"] or None,
+                user_id=scoped_principal.user_id,
+                tenant_id=scoped_principal.tenant_id or None,
+                agent_id=scoped_principal.agent_id or None,
                 session_id=source["conversation_id"],
                 outcome="processing",
             )
@@ -111,11 +113,11 @@ def process_next_conversation_job(
             return persist_prepared_dialogue(
                 session,
                 prepared,
-                user_id=claim["user_id"],
+                user_id=scoped_principal.user_id,
                 source=f"conversation:{source['message_id']}",
                 session_id=source["conversation_id"],
-                tenant_id=claim["tenant_id"] or None,
-                agent_id=claim["agent_id"] or None,
+                tenant_id=scoped_principal.tenant_id or None,
+                agent_id=scoped_principal.agent_id or None,
                 ingest_event_ids=[event.id],
                 provenance_extra=provenance,
             )

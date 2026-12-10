@@ -89,7 +89,9 @@ def _register_context(mod, origin):
     return ctx
 
 
-@pytest.mark.parametrize("origin", ["process_notification", "delegation_result"])
+@pytest.mark.parametrize(
+    "origin", ["process_notification", "delegation_result", "kanban_wake", "future_origin"]
+)
 @pytest.mark.parametrize("platform", ["cli", "desktop"])
 @pytest.mark.parametrize("sid", ["user_s1", ""])
 def test_notification_origin_is_readonly_but_still_injects(mod, origin, platform, sid):
@@ -123,7 +125,7 @@ def test_unavailable_origin_api_falls_back_to_platform(mod, platform):
         calls["backfill"].assert_called_once()
 
 
-@pytest.mark.parametrize("origin", [None, "future_origin", ["process_notification"]])
+@pytest.mark.parametrize("origin", [None, "", ["process_notification"]])
 @pytest.mark.parametrize("platform", ["cli", "desktop", "cron", "subagent"])
 def test_other_origins_preserve_platform_behavior(mod, origin, platform):
     _register_context(mod, origin)
@@ -150,7 +152,9 @@ def test_legacy_registered_context_still_writes_primary_turns(mod, api):
     calls["backfill"].assert_called_once()
 
 
-@pytest.mark.parametrize("origin", ["process_notification", "delegation_result"])
+@pytest.mark.parametrize(
+    "origin", ["process_notification", "delegation_result", "kanban_wake", "future_origin"]
+)
 def test_notification_isolation_survives_empty_platform_config(monkeypatch, origin):
     m = _load(monkeypatch, env_value="")
     _register_context(m, origin)
@@ -159,7 +163,9 @@ def test_notification_isolation_survives_empty_platform_config(monkeypatch, orig
         call.assert_not_called()
 
 
-@pytest.mark.parametrize("origin", ["process_notification", "delegation_result"])
+@pytest.mark.parametrize(
+    "origin", ["process_notification", "delegation_result", "kanban_wake", "future_origin"]
+)
 @pytest.mark.parametrize("exit_reason", ["text_response(stop)", "blocked_by_plugin_pre_llm_call"])
 def test_notification_in_same_session_preserves_pending_primary_turn(mod, origin, exit_reason):
     ctx = _register_context(mod, None)

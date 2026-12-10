@@ -81,6 +81,37 @@ _CONSTRAINT_PATTERNS = [
     re.compile(r"^(?:务必|必须|坚决)\s*[:：]?\s*(.+)$"),
 ]
 
+# 只认明确自述；短期用药不借用程序铁律的永不衰减标记。
+_PERSONAL_CONSTRAINT_AMBIGUITY = re.compile(
+    r"可能|也许|或许|好像|似乎|疑似|怀疑|猜测|不确定|没有|并不|并非|不是|未曾|"
+    r"不再|不太|不怎么|是否|是不是|会不会|能不能|要不要|怎么|为什么|"
+    r"建议|推荐|听说|据说|医生说|朋友|家人|同事|孩子|父亲|母亲|爸爸|妈妈|"
+    r"儿子|女儿|他|她|它|你|假设|假装|举例|例如"
+)
+_MEDICATION_CLAUSE = (
+    r"(?:目前|最近|这周|这几天|这段时间)?(?:正在|在)(?:吃|服用|用)"
+    r"(?:[\u4e00-\u9fffA-Za-z0-9-]{0,20}(?:药物|药|抗生素)|头孢|胰岛素)"
+)
+_HEALTH_CONDITION = (
+    r"(?:高血压|哮喘|痛风|癫痫|"
+    r"(?![\u4e00-\u9fff]*[的患得人个位名])[\u4e00-\u9fff]{1,12}(?:病|症|炎))"
+)
+_PERSONAL_CONSTRAINT_PATTERNS = [
+    re.compile(r"我(?:对)?[^不，。；！？,.!?;:：]{1,24}(?:过敏|不耐受)"),
+    re.compile(
+        r"我(?:不能|不)(?:吃|喝)(?!.*(?:会|就|时|的话|否则|所以|导致|以免|应该|需要|可以))"
+        r"[^，。；！？,.!?;:：]{1,24}"
+    ),
+    re.compile(r"我(?:吃素|是素食(?:主义)?者)"),
+    re.compile(rf"我{_MEDICATION_CLAUSE}"),
+    re.compile(rf"我(?:患有|有){_HEALTH_CONDITION}(?:[，,](?:我)?{_MEDICATION_CLAUSE})?"),
+    re.compile(
+        r"我(?:的)?(?:膝盖|脚踝|手腕|腰|背|腿|手|肩|颈椎|头部|脊柱)?"
+        r"(?:曾经)?(?:受过伤|有旧伤)"
+    ),
+    re.compile(r"我(?:会)?晕(?:车|船|机)"),
+]
+
 # 4. Config 轨：配置参数与默认值（支持有空格与无空格）
 _CONFIG_PATTERNS = [
     re.compile(r"^(?:配置|参数|默认)\s*([a-zA-Z0-9_\-\.]+)\s*(?:为|是|设为|:=|=)\s*(.+)$"),
@@ -118,6 +149,17 @@ class ZhishuEngine:
         # 形状判定取代句尾后缀侥幸（句尾换字不再翻车），整句放行给大模型
         if _RHETORICAL_SHAPES.match(text):
             return None
+
+        # 个人约束先于通用自称，避免“我是素食主义者”被写成身份事实。
+        if not _PERSONAL_CONSTRAINT_AMBIGUITY.search(text):
+            for pat in _PERSONAL_CONSTRAINT_PATTERNS:
+                if pat.fullmatch(text.rstrip("。.!！")):
+                    return cls._build_result(
+                        lane="rule",
+                        rail="constraint",
+                        summary=f"个人约束：{text}",
+                        constraints=[text],
+                    )
 
         # --- 轨 1: Fact 自我事实 ---
         for pat_list, prefix in _FACT_RULES:

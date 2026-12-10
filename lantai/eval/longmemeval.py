@@ -174,6 +174,46 @@ def half_question_detect(expected_n: int, got_n: int) -> bool:
     return got_n < expected_n
 
 
+def aggregate_repeated_metrics(repeats: list[list[dict]]) -> dict:
+    """Aggregate aligned repeated question runs and expose per-question flips."""
+    if not repeats:
+        raise ValueError("at least one repeat is required")
+    ids = [row.get("question_id") for row in repeats[0]]
+    if not ids or any(not isinstance(item, str) or not item for item in ids):
+        raise ValueError("repeat question ids must be non-empty")
+    if len(ids) != len(set(ids)):
+        raise ValueError("repeat question ids must be unique")
+    for run in repeats:
+        run_ids = [row.get("question_id") for row in run]
+        if run_ids != ids:
+            raise ValueError("repeat question ids must align")
+    run_reports = [aggregate_metrics(run) for run in repeats]
+    from lantai.eval.intervals import summarize_repeats
+
+    metric_names = (
+        "recall_at_2_all",
+        "recall_at_5_all",
+        "recall_at_2_conditional_gate_pass",
+        "recall_at_5_conditional_gate_pass",
+        "coverage_full_rate",
+    )
+    repeat_summary = {}
+    for name in metric_names:
+        values = [report[name] for report in run_reports if report.get(name) is not None]
+        repeat_summary[name] = summarize_repeats(values)
+    flips = []
+    for index, question_id in enumerate(ids):
+        values = [bool(run[index].get("hit_at_5")) for run in repeats]
+        if len(set(values)) > 1:
+            flips.append(question_id)
+    return {
+        "repeat_runs": run_reports,
+        "repeat_summary": repeat_summary,
+        "flip_ids": flips,
+        "repeat_count": len(repeats),
+    }
+
+
 def aggregate_metrics(records: list[dict]) -> dict:
     """逐题记录 → 汇总指标。
 
@@ -201,7 +241,21 @@ def aggregate_metrics(records: list[dict]) -> dict:
                 "recall_at_5": rate(rows, "hit_at_5"),
                 "descriptive_only": True,  # 分层小样本，禁作比较（票 B）
             }
+    from lantai.eval.intervals import wilson
+
+    intervals = {
+        name + "_ci": wilson(sum(bool(r.get(key)) for r in rows), len(rows))
+        for name, rows, key in [
+            ("recall_at_2_all", non_abst, "hit_at_2"),
+            ("recall_at_5_all", non_abst, "hit_at_5"),
+            ("recall_at_2_conditional_gate_pass", gate_pass, "hit_at_2"),
+            ("recall_at_5_conditional_gate_pass", gate_pass, "hit_at_5"),
+            ("coverage_full_rate", non_abst, "coverage_full"),
+        ]
+    }
     return {
+        **intervals,
+        "low_power": len(non_abst) < 30,
         "n": n,
         "abstention_n": len(abst),
         "gate_skipped_n": sum(1 for r in non_abst if r.get("gate_skipped")),

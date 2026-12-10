@@ -1233,6 +1233,7 @@ def _hybrid_search_impl(
     # Step 2: 向量检索（ChromaDB HNSW 索引，异常平滑降级：拾遗 ADR-0028）
     fetch_n = candidate_n * p.reranker_multiplier
     vector_results = []
+    vector_disabled_reason = None
     try:
         # lane / domain 附加条件（票 .scratch/readside-gaps/15 前是平铺多键，
         # 与 principal 条件叠加后超过 Chroma「where 只接受一个顶层算符」的
@@ -1266,6 +1267,14 @@ def _hybrid_search_impl(
         vector_results = [r for r in vector_results if r.get("distance", 1.0) < 0.8]
     except Exception as e:
         logger.warning(f"Vector search failed, falling back to keyword (Shiyi): {e}")
+        message = str(e)
+        vector_disabled_reason = (
+            "embed_model_mismatch"
+            if message.startswith("embedding identity mismatch")
+            else "embed_identity_unknown"
+            if message.startswith("embedding identity unknown")
+            else "vector_search_failed"
+        )
         vector_results = []
 
     if trace:
@@ -1278,6 +1287,7 @@ def _hybrid_search_impl(
                 "candidate_count": len(vector_results),
                 "score_range": [round(min(scores), 3), round(max(scores), 3)] if scores else None,
                 "fallback": not vector_results,
+                "vector_disabled_reason": vector_disabled_reason,
             }
         )
 

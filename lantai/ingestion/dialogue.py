@@ -279,7 +279,28 @@ def prepare_dialogue(
     elif _is_chitchat(text):
         lane, initial_status = "general", "rejected"
     else:
-        fp_data = extract_candidate(text[:40], text, prompt_overrides=prompt_overrides)
+        from lantai.llm.prompts import (
+            DIALOGUE_EXTRACT_SYS,
+            DIALOGUE_EXTRACT_USER_TEMPLATE,
+            DIALOGUE_PRIVACY_POLICY,
+        )
+        from lantai.services.prompt_service import get_prompt
+
+        prompts = (
+            dict(prompt_overrides)
+            if prompt_overrides is not None
+            else {
+                "EXTRACT_SYS": get_prompt("EXTRACT_SYS", DIALOGUE_EXTRACT_SYS),
+                "EXTRACT_USER_TEMPLATE": get_prompt(
+                    "EXTRACT_USER_TEMPLATE", DIALOGUE_EXTRACT_USER_TEMPLATE
+                ),
+            }
+        )
+        prompts["EXTRACT_SYS"] = (
+            prompts.get("EXTRACT_SYS", DIALOGUE_EXTRACT_SYS) + "\n" + DIALOGUE_PRIVACY_POLICY
+        )
+        prompts.setdefault("EXTRACT_USER_TEMPLATE", DIALOGUE_EXTRACT_USER_TEMPLATE)
+        fp_data = extract_candidate(text[:40], text, prompt_overrides=prompts)
         lane, initial_status = _guess_lane(text), "new"
 
     # Keep the original aware timestamp separate from database normalization:
@@ -343,6 +364,9 @@ def persist_prepared_dialogue(
     if doc is None:
         doc_kwargs = {
             "id": new_id("doc"),
+            "user_id": user_id or "default",
+            "tenant_id": tenant_id,
+            "agent_id": agent_id,
             "source_type": "dialogue",
             "source_id": source,
             "url": "",

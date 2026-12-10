@@ -4,6 +4,9 @@
 仅允许 mock 外部 LLM/向量嵌入依赖。
 """
 
+import hashlib
+import json
+from dataclasses import replace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -12,9 +15,10 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine, select
 
 import lantai.storage.db as db_module
+from lantai.cognition.tongpao import CrystalDraft, TongpaoEngine
 from lantai.core.auth import Principal
 from lantai.core.ids import new_id
-from lantai.models.tables import MemoryEdge, MemoryItem, SkillCrystal
+from lantai.models.tables import MemoryEdge, MemoryItem, SkillCrystal, SwarmKnowledgeEvent
 from lantai.storage.fts import init_fts
 
 
@@ -39,6 +43,24 @@ def tongpao_crystal_env():
         patch("lantai.retrieval.hybrid.get_vector_store", return_value=vector_store_mock),
     ):
         yield session_factory, engine
+
+
+def _verified_crystal(principal, *, name, trigger, steps):
+    crystal_id = TongpaoEngine(principal=principal).register_crystal(
+        CrystalDraft(name, trigger, steps, 1, 0)
+    )
+    version = hashlib.sha256(
+        json.dumps([trigger, steps], ensure_ascii=False, separators=(",", ":")).encode()
+    ).hexdigest()
+    for index, actor in enumerate((principal.agent_id, "agent-reviewer", principal.agent_id)):
+        TongpaoEngine(principal=replace(principal, agent_id=actor)).record_shadow_result(
+            crystal_id,
+            agent_id=actor,
+            success=True,
+            verification_hash=version,
+            execution_id=f"run-{index}",
+        )
+    return crystal_id
 
 
 def test_crystal_model_has_federation_fields(tongpao_crystal_env):
@@ -184,43 +206,29 @@ def test_crystal_promote_pipeline_to_swarm_shared(tongpao_crystal_env):
     session_factory, _ = tongpao_crystal_env
     from lantai.evolution.crystal_promoter import promote_crystal
 
-    cid = new_id("crystal")
-    with session_factory() as s:
-        s.add(
-            SkillCrystal(
-                id=cid,
-                skill_name="k8s-rollout-workflow",
-                trigger_rule="K8s 生产发布部署",
-                procedure="- 步骤一：执行 kubectl rollout status\n- 步骤二：检查健康探针",
-                tenant_id="tenant_alpha",
-                federation_id="federation_alpha",
-                user_id="user_dev",
-                agent_id="agent_devops",
-                source_agent_id="agent_devops",
-                hit_count=5,
-                success_count=3,
-                replica_agent_ids=["agent_devops", "agent-reviewer"],
-                status="candidate",
-                shared_scope="private",
-            )
-        )
-        s.commit()
-
     principal = Principal(
         tenant_id="tenant_alpha",
         user_id="user_dev",
         agent_id="agent_devops",
         federation_id="federation_alpha",
     )
+    tested_steps = ["执行 kubectl rollout status", "检查健康探针"]
+    cid = _verified_crystal(
+        principal,
+        name="k8s-rollout-workflow",
+        trigger="K8s 生产发布部署",
+        steps=tested_steps,
+    )
     res = promote_crystal(
         cid,
-        steps=["执行 kubectl rollout status", "检查健康探针", "确认无回滚告警"],
+        steps=[*tested_steps, "确认无回滚告警"],
         principal=principal,
     )
 
     assert res["ok"] is True
     assert res["status"] == "promoted"
     assert res["shared_scope"] == "swarm_shared"
+    assert res["steps"] == tested_steps
     memory_id = res["memory_id"]
     assert memory_id
 
@@ -237,6 +245,7 @@ def test_crystal_promote_pipeline_to_swarm_shared(tongpao_crystal_env):
         assert mem.shared_scope == "swarm_shared"
         assert mem.tenant_id == "tenant_alpha"
         assert mem.federation_id == "federation_alpha"
+        assert mem.structure["steps"] == tested_steps
 
         # 3. 验证图谱溯源边
         edges = s.exec(
@@ -247,6 +256,47 @@ def test_crystal_promote_pipeline_to_swarm_shared(tongpao_crystal_env):
         ).all()
         assert len(edges) >= 1
         assert edges[0].relation == "leads_to"
+
+
+def test_legacy_counters_without_verified_reports_do_not_publish(tongpao_crystal_env):
+    session_factory, _ = tongpao_crystal_env
+    from lantai.evolution.crystal_promoter import promote_crystal
+
+    principal = Principal(
+        tenant_id="tenant_alpha",
+        user_id="user_dev",
+        agent_id="agent_a",
+        federation_id="federation_alpha",
+    )
+    crystal_id = new_id("crystal")
+    with session_factory() as session:
+        session.add(
+            SkillCrystal(
+                id=crystal_id,
+                skill_name="legacy-counter-only",
+                trigger_rule="发布前",
+                procedure="- 执行测试\n- 检查结果",
+                tenant_id=principal.tenant_id,
+                user_id=principal.user_id,
+                agent_id=principal.agent_id,
+                federation_id=principal.federation_id,
+                hit_count=100,
+                success_count=100,
+                replica_agent_ids=[principal.agent_id, "agent-reviewer"],
+                status="candidate",
+                shadow_state="observing",
+            )
+        )
+        session.commit()
+
+    result = promote_crystal(crystal_id, principal=principal)
+
+    assert result["ok"] is False
+    assert result["status"] == "pending_review"
+    with session_factory() as session:
+        assert session.get(SkillCrystal, crystal_id).shadow_state == "pending_review"
+        assert session.exec(select(MemoryItem)).all() == []
+        assert session.exec(select(SwarmKnowledgeEvent)).all() == []
 
 
 def test_cross_agent_skill_inheritance_and_isolation(tongpao_crystal_env):
@@ -276,31 +326,16 @@ def test_cross_agent_skill_inheritance_and_isolation(tongpao_crystal_env):
     assert priv_skill["ok"] is True
 
     # 2. Agent A 拥有一个高频结晶并晋升至公共殿堂
-    cid = new_id("crystal")
-    with session_factory() as s:
-        s.add(
-            SkillCrystal(
-                id=cid,
-                skill_name="public-python-packaging",
-                trigger_rule="Python 模块分发与打包最佳实践",
-                procedure="使用 pyproject.toml 与 hatchling 构建 wheel",
-                tenant_id="tenant_alpha",
-                federation_id="federation_alpha",
-                user_id="user_dev",
-                agent_id="agent_a",
-                source_agent_id="agent_a",
-                hit_count=6,
-                success_count=4,
-                replica_agent_ids=["agent_a", "agent_b"],
-                status="candidate",
-                shared_scope="private",
-            )
-        )
-        s.commit()
-
+    tested_steps = ["配置 pyproject.toml", "运行 hatch build", "检查 dist 产物"]
+    cid = _verified_crystal(
+        p_a,
+        name="public-python-packaging",
+        trigger="Python 模块分发与打包最佳实践",
+        steps=tested_steps,
+    )
     prom_res = promote_crystal(
         cid,
-        steps=["配置 pyproject.toml", "运行 hatch build", "检查 dist 产物"],
+        steps=tested_steps,
         principal=p_a,
     )
     assert prom_res["ok"] is True

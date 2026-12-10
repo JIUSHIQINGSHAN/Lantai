@@ -58,7 +58,7 @@ async def _limited_request(request: Request) -> Request:
     return Request(request.scope, receive=receive)
 
 
-def _error(status_code: int, detail: str) -> JSONResponse:
+def _error(status_code: int, detail: object) -> JSONResponse:
     return JSONResponse({"detail": detail}, status_code=status_code, headers=_NO_STORE)
 
 
@@ -107,11 +107,14 @@ class ConversationRoute(APIRoute):
             except (SQLAlchemyError, sqlite3.Error):
                 return _error(503, "Conversation storage unavailable")
             except StarletteHTTPException as exc:
+                if exc.status_code == 409 and isinstance(exc.detail, dict):
+                    return _error(409, exc.detail)
                 detail = {
                     401: "Authentication required",
                     403: "Conversation scope forbidden",
                     404: "Conversation message not found",
                     413: "Conversation request too large",
+                    409: "Deletion affects derived conclusions; preview before confirming",
                 }.get(exc.status_code, "Conversation request failed")
                 return _error(exc.status_code, detail)
             response.headers["Cache-Control"] = "no-store"
@@ -199,7 +202,24 @@ def delete_message(
     store: MessageStore = Depends(get_message_store),
 ) -> dict:
     """Clear the body and preserve the identity used to reject old replays."""
-    message = store.delete(principal, message_id)
+    from lantai.services.deletion_service import delete_unaffected_source
+
+    # Resolve visibility through the same store/engine first.  This keeps a
+    # foreign message indistinguishable from a missing one and avoids asking
+    # the global application database to preview a test/tenant-local store.
+    if store.get(principal, message_id) is None:
+        raise HTTPException(404, "Conversation message not found")
+    # A minimal conversation-only store is a supported test/development seam;
+    # it has no memory tables to inspect, so there cannot be a derivative
+    # impact to preview.  Full application stores do have the table and use
+    # the complete disposal gate.
+    from sqlalchemy import inspect
+
+    if inspect(store._engine).has_table("memoryitem"):
+        delete_unaffected_source("message", message_id, principal=principal, engine=store._engine)
+        message = store.get(principal, message_id)
+    else:
+        message = store.delete(principal, message_id)
     if message is None:
         raise HTTPException(404, "Conversation message not found")
     return message

@@ -95,7 +95,9 @@ def log_retrieval(
             _tokens_from_results,
             estimate_tokens,
         )
+        from lantai.security.secret_guard import redact_secret_text
 
+        stored_query = redact_secret_text(query) if persist_query else ""
         with db.get_session() as s:
             s.add(
                 RetrievalEvent(
@@ -104,8 +106,8 @@ def log_retrieval(
                     tenant_id=getattr(principal, "tenant_id", None),
                     agent_id=getattr(principal, "agent_id", None),
                     trace_id=trace_id or "",
-                    query_text=query if persist_query else "",
-                    query_norm_hash=_norm_hash(query) if persist_query else "",
+                    query_text=stored_query,
+                    query_norm_hash=_norm_hash(stored_query) if persist_query else "",
                     lane=",".join(lanes) if lanes else "",
                     session_id=(session_id or "").strip() or None,
                     request_id=(request_id or "").strip() or None,

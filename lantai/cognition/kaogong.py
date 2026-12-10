@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
@@ -258,7 +259,9 @@ class KaogongEngine:
 
         return res
 
-    def run_cycle(self, limit: int = 100) -> dict[str, Any]:
+    def run_cycle(
+        self, limit: int = 100, *, before_commit: Callable[[Session], dict] | None = None
+    ) -> dict[str, Any]:
         """批量对库内 active 记忆执行考功巡检与落库。
 
         **写副作用身份闸（票 `.scratch/v0.64-next-window-2026-11/09`，N-03
@@ -283,16 +286,20 @@ class KaogongEngine:
                 "skipped_no_principal": True,
             }
         if self.session is not None:
-            return self._run_cycle(self.session, limit)
+            return self._run_cycle(self.session, limit, before_commit=before_commit)
         with db.get_session() as s:
-            return self._run_cycle(s, limit)
+            return self._run_cycle(s, limit, before_commit=before_commit)
 
-    def _run_cycle(self, s: Session, limit: int) -> dict[str, Any]:
+    def _run_cycle(
+        self, s: Session, limit: int, *, before_commit: Callable[[Session], dict] | None = None
+    ) -> dict[str, Any]:
         global _LATEST_KAOGONG_REPORT
-        q = select(MemoryItem).where(MemoryItem.status == "active")
+        q = select(MemoryItem).where(MemoryItem.status == "active").order_by(MemoryItem.id)
         scope = self._owned_scope()
         if scope is not None:
             q = q.where(scope)
+        if before_commit is not None and (s.new or s.dirty or s.deleted):
+            raise ValueError("批量验收需要没有未提交修改的独立会话")
         items = s.exec(q.limit(limit)).all()
 
         promoted_count = 0
@@ -300,51 +307,86 @@ class KaogongEngine:
         kept_count = 0
         details: list[dict[str, Any]] = []
 
-        for mem in items:
-            if not self._check_access(owner_id=mem.user_id, tenant_id=mem.tenant_id):
-                continue
-            res = self.evaluate_item(mem)
-            if res.action == "promote_longterm":
-                # 票 23：判定类写路径——条件 UPDATE 写时重验扫描期
-                # importance/tier/status（判定输入），扫描到落笔之间被并发
-                # 反馈/保活改过的行跳过本次落笔（宁 miss 不脏写，红测 F6）；
-                # 快照绝对值覆写会把刚被表扬的记忆打成低分。
-                claimed = atomic_update(
-                    s,
-                    MemoryItem,
-                    mem.id,
-                    {
-                        "tier": "longterm",
-                        "decay_class": "semantic",
-                        "importance": res.new_importance,
-                    },
-                    MemoryItem.importance == mem.importance,
-                    MemoryItem.tier == mem.tier,
-                    MemoryItem.status == "active",
-                )
-                if claimed:
-                    promoted_count += 1
-                    details.append(res.to_dict(fenced=True))
+        savepoint = s.begin_nested() if before_commit is not None else None
+        acceptance = None
+        try:
+            for mem in items:
+                if not self._check_access(owner_id=mem.user_id, tenant_id=mem.tenant_id):
+                    continue
+                res = self.evaluate_item(mem)
+                if res.action == "promote_longterm":
+                    # 票 23：判定类写路径——条件 UPDATE 写时重验扫描期
+                    # importance/tier/status（判定输入），扫描到落笔之间被并发
+                    # 反馈/保活改过的行跳过本次落笔（宁 miss 不脏写，红测 F6）；
+                    # 快照绝对值覆写会把刚被表扬的记忆打成低分。
+                    claimed = atomic_update(
+                        s,
+                        MemoryItem,
+                        mem.id,
+                        {
+                            "tier": "longterm",
+                            "decay_class": "semantic",
+                            "importance": res.new_importance,
+                        },
+                        MemoryItem.importance == mem.importance,
+                        MemoryItem.tier == mem.tier,
+                        MemoryItem.status == "active",
+                        MemoryItem.use_count == mem.use_count,
+                        MemoryItem.helpful_count == mem.helpful_count,
+                        MemoryItem.decay_class == mem.decay_class,
+                        MemoryItem.user_id == mem.user_id,
+                        MemoryItem.tenant_id == mem.tenant_id,
+                    )
+                    if claimed:
+                        promoted_count += 1
+                        details.append(res.to_dict(fenced=True))
+                    else:
+                        kept_count += 1
+                elif res.action == "demote_deprecate":
+                    claimed = atomic_update(
+                        s,
+                        MemoryItem,
+                        mem.id,
+                        {"importance": res.new_importance},
+                        MemoryItem.tier == mem.tier,
+                        MemoryItem.importance == mem.importance,
+                        MemoryItem.status == "active",
+                        MemoryItem.use_count == mem.use_count,
+                        MemoryItem.helpful_count == mem.helpful_count,
+                        MemoryItem.decay_class == mem.decay_class,
+                        MemoryItem.user_id == mem.user_id,
+                        MemoryItem.tenant_id == mem.tenant_id,
+                    )
+                    if claimed:
+                        demoted_count += 1
+                        details.append(res.to_dict(fenced=True))
+                    else:
+                        kept_count += 1
                 else:
                     kept_count += 1
-            elif res.action == "demote_deprecate":
-                claimed = atomic_update(
-                    s,
-                    MemoryItem,
-                    mem.id,
-                    {"importance": res.new_importance},
-                    MemoryItem.importance == mem.importance,
-                    MemoryItem.status == "active",
-                )
-                if claimed:
-                    demoted_count += 1
-                    details.append(res.to_dict(fenced=True))
-                else:
-                    kept_count += 1
-            else:
-                kept_count += 1
 
-        s.commit()
+            if before_commit is not None:
+                s.expire_all()
+                acceptance = before_commit(s)
+                if not acceptance.get("accepted"):
+                    savepoint.rollback()
+                    s.expire_all()
+                    return {
+                        "evaluated": len(items),
+                        "promoted_longterm": 0,
+                        "demoted": 0,
+                        "kept": len(items),
+                        "details": [],
+                        "answer_use": [],
+                        "evaluated_at": iso_utc(utcnow()),
+                        "batch_acceptance": acceptance,
+                    }
+            s.commit()
+        except BaseException:
+            if savepoint is not None and savepoint.is_active:
+                savepoint.rollback()
+                s.expire_all()
+            raise
         # Observational counts are report-only: never feed the scoring inputs above.
         answer_use = [
             {"memory_id": mid, "observed_count": count, "used_signal": used}
@@ -371,6 +413,8 @@ class KaogongEngine:
             "answer_use": answer_use,
             "evaluated_at": iso_utc(utcnow()),
         }
+        if acceptance is not None:
+            report["batch_acceptance"] = acceptance
         _LATEST_KAOGONG_REPORT = deepcopy(report)
         logger.info(
             "考功：巡检完成（总计 %d，晋升长期 %d，降权 %d，保持 %d）",

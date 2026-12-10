@@ -102,7 +102,33 @@ def render_report(result: dict) -> str:
         "> 注：陈旧/残留/词中错字/改写类指标为诚实测量，可能暴露检索层真实缺口，"
         "修复遵循「宁 miss 不脏写」由人工闸门裁决，不自动改写。"
     )
+    if "repeat_summary" in result:
+        lines += [
+            "",
+            "重复评测（各次独立种子清理）：",
+            json.dumps(result["repeat_summary"], ensure_ascii=False, indent=2),
+        ]
+        for index, run in enumerate(result.get("repeat_runs", []), start=1):
+            lines += [
+                "",
+                f"### 第 {index} 次评测",
+                "",
+                "```json",
+                json.dumps(run, ensure_ascii=False, indent=2),
+                "```",
+            ]
     return "\n".join(lines)
+
+
+def render_json(result: dict) -> str:
+    output = result["metrics"]
+    if "repeat_runs" in result:
+        output = {
+            **output,
+            "repeat_runs": result["repeat_runs"],
+            "repeat_summary": result["repeat_summary"],
+        }
+    return json.dumps(output, ensure_ascii=False, indent=2)
 
 
 def main() -> int:
@@ -127,7 +153,10 @@ def main() -> int:
         default="rule",
         help="回答层判官：rule=确定性要点命中（离线），llm=LLM 判官（需 API），off=不计",
     )
+    ap.add_argument("--repeats", type=int, default=1)
     args = ap.parse_args()
+    if args.repeats < 1:
+        ap.error("--repeats must be positive")
 
     dataset = build_chinese_dataset()
 
@@ -140,22 +169,45 @@ def main() -> int:
                 file=sys.stderr,
             )
         result = run_offline_eval(
-            dataset, top_k=args.top_k, judge="rule" if args.judge != "off" else "off"
+            dataset,
+            top_k=args.top_k,
+            judge="rule" if args.judge != "off" else "off",
+            repeats=args.repeats,
         )
         ok, actual = check_gates(result)
-        print(render_report(result))
-        print("\n## 门禁判定（FTS 兜底最严格基准）")
-        for k, v in actual.items():
-            mark = "PASS" if v == GATES[k] else "FAIL"
-            print(f"- [{mark}] {k} = {v}（门槛 {GATES[k]}）")
-        print("\n门禁结果: " + ("PASS" if ok else "FAIL"))
+        if args.json and args.repeats > 1:
+            print(render_json(result))
+        else:
+            print(render_report(result))
+            print("\n## 门禁判定（FTS 兜底最严格基准）")
+            for k, v in actual.items():
+                mark = "PASS" if v == GATES[k] else "FAIL"
+                print(f"- [{mark}] {k} = {v}（门槛 {GATES[k]}）")
+            print("\n门禁结果: " + ("PASS" if ok else "FAIL"))
         return 0 if ok else 1
 
     search = _make_search(args.intent, args.top_k)
-    result = evaluate_forgetting_quality(dataset, search=search, top_k=args.top_k, judge=args.judge)
+    from lantai.eval.intervals import summarize_repeats
+
+    runs = [
+        evaluate_forgetting_quality(dataset, search=search, top_k=args.top_k, judge=args.judge)
+        for _ in range(args.repeats)
+    ]
+    result = runs[0]
+    if args.repeats > 1:
+        result = {
+            **result,
+            "repeat_runs": runs,
+            "repeat_summary": {
+                key: summarize_repeats([run["metrics"][key] for run in runs])
+                for key, value in result["metrics"].items()
+                if type(value) in (float, int)
+                and all(type(run["metrics"].get(key)) in (float, int) for run in runs)
+            },
+        }
 
     if args.json:
-        print(json.dumps(result["metrics"], ensure_ascii=False, indent=2))
+        print(render_json(result))
         return 0
 
     report = render_report(result)

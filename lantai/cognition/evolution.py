@@ -173,16 +173,17 @@ class EvolutionEngine:
 
         proposals = []
         for pat in patterns:
+            # Keep the trace complete even when the caller supplies a score for
+            # a deterministic test or offline evaluation.
+            evidence_quality = 0.6
+            independent_support = min(
+                1.0, pat.independent_source_count / max(1, pat.occurrence_count)
+            )
+            recurrence = min(1.0, pat.occurrence_count / 3.0)
             if mock_score:
                 score = mock_score
             else:
                 # 真实认识论评分：从关联的 source_ids 查询真实 Evidence 表计算证据质量与独立性
-                evidence_quality = 0.6
-                independent_support = min(
-                    1.0, pat.independent_source_count / max(1, pat.occurrence_count)
-                )
-                recurrence = min(1.0, pat.occurrence_count / 3.0)
-
                 if self.db is not None and pat.source_ids:
                     from sqlmodel import select
 

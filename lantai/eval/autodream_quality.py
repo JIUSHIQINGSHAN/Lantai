@@ -248,7 +248,13 @@ def _evaluate(cases: tuple[QualityCase, ...], *, legacy: bool) -> dict:
             ]
     finally:
         engine.dispose()
+    from lantai.eval.intervals import wilson
+
     return {
+        "bad_merge_rate_ci": list(wilson(bad, len(cluster_rows))) if cluster_rows else None,
+        "conflict_leak_rate_ci": list(wilson(leaked, conflict_total)) if conflict_total else None,
+        "recall_of_true_clusters_ci": list(wilson(recalled, true_total)) if true_total else None,
+        "low_power": min(len(cluster_rows), conflict_total, true_total) < 30,
         "bad_merge_rate": round(bad / len(cluster_rows), 4) if cluster_rows else 0.0,
         "bad_merge_count": bad,
         "cluster_count": len(cluster_rows),
@@ -264,14 +270,45 @@ def _evaluate(cases: tuple[QualityCase, ...], *, legacy: bool) -> dict:
     }
 
 
-def run_quality_evaluation(cases: tuple[QualityCase, ...] = CASES) -> dict:
+def run_quality_evaluation(cases: tuple[QualityCase, ...] = CASES, *, repeats: int = 1) -> dict:
+    from lantai.eval.intervals import summarize_repeats
+
+    if type(repeats) is not int or repeats < 1:
+        raise ValueError("repeats must be a positive integer")
+    runs = [_run_quality_once(cases) for _ in range(repeats)]
+    if repeats == 1:
+        return runs[0]
+    return {
+        **runs[0],
+        "repeat_runs": runs,
+        "repeat_summary": {
+            arm: {
+                metric: summarize_repeats([run[arm][metric] for run in runs])
+                for metric in ("bad_merge_rate", "conflict_leak_rate", "recall_of_true_clusters")
+            }
+            for arm in ("baseline", "current")
+        },
+    }
+
+
+def _run_quality_once(cases: tuple[QualityCase, ...]) -> dict:
     """同一份固定标签集测旧/新算法，输出仅含合成编号与指标，不含正文。"""
+    from lantai.eval.intervals import compare_intervals
+
+    baseline = _evaluate(cases, legacy=True)
+    current = _evaluate(cases, legacy=False)
     return {
         "corpus_version": "autodream-zh-v1",
+        "evaluation_scope": "offline_synthetic_rule_quality",
+        "model_quality_evaluated": False,
         "tokenizer": f"jieba-{jieba.__version__}",
         "sample_count": sum(len(case.texts) for case in cases),
-        "baseline": _evaluate(cases, legacy=True),
-        "current": _evaluate(cases, legacy=False),
+        "baseline": baseline,
+        "current": current,
+        "comparison": {
+            metric: compare_intervals(current[f"{metric}_ci"], baseline[f"{metric}_ci"])
+            for metric in ("bad_merge_rate", "conflict_leak_rate", "recall_of_true_clusters")
+        },
     }
 
 
@@ -282,7 +319,14 @@ def main() -> None:
 
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    print(json.dumps(run_quality_evaluation(), ensure_ascii=False, indent=2))
+    from argparse import ArgumentParser
+
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--repeats", type=int, default=1)
+    args = parser.parse_args()
+    if args.repeats < 1:
+        parser.error("--repeats must be positive")
+    print(json.dumps(run_quality_evaluation(repeats=args.repeats), ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

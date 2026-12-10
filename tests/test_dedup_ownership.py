@@ -478,27 +478,21 @@ class TestApplyDedupPassesFilters:
 
     @pytest.fixture()
     def chroma_env(self, dd_env, tmp_path, monkeypatch):
-        import chromadb
-        from chromadb.config import Settings as ChromaSettings
-
         path = str(tmp_path / "chroma")
         monkeypatch.setattr("lantai.core.settings.settings.CHROMADB_PATH", path)
+        monkeypatch.setattr("lantai.core.settings.settings.EMBED_MODEL", "dedup-test-model")
+        monkeypatch.setattr(
+            "lantai.core.settings.settings.OPENAI_BASE_URL", "https://dedup.example.test/v1"
+        )
         import lantai.storage.vector_store as vs_mod
 
-        monkeypatch.setattr(vs_mod, "_store", None)
-        client = chromadb.PersistentClient(
-            path=path, settings=ChromaSettings(anonymized_telemetry=False)
-        )
-        coll = client.create_collection(
-            "lantai_vectors",
-            configuration={"hnsw": {"space": "cosine"}},
-            embedding_function=None,
-        )
+        store = vs_mod.ChromaVectorStore()
+        monkeypatch.setattr(vs_mod, "_store", store)
         # 三条同向量的记忆：A 自己的、B 的、NULL 属主的老行
-        coll.add(
-            ids=["m-A", "m-B", "m-legacy"],
-            embeddings=[[0.5] * 4] * 3,
-            metadatas=[
+        store.add(
+            ["m-A", "m-B", "m-legacy"],
+            [[0.5] * 4] * 3,
+            [
                 {"user_id": "user-A", "lane": "preference"},
                 {"user_id": "user-B", "lane": "preference"},
                 {"user_id": "", "lane": "preference"},

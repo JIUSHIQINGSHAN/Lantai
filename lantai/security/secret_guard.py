@@ -33,7 +33,7 @@ _SECRET_PATTERNS: dict[str, re.Pattern[str]] = {
         r"(?i)(?<![A-Za-z0-9_])(?:[a-z][a-z0-9+.-]*://)[^\s/@:]+:([^\s/@]+)@"
     ),
     "credential_assignment": re.compile(
-        r"(?i)\b[A-Z][A-Z0-9_]*(?:PASSWORD|PASSWD|TOKEN|SECRET|API_KEY|PRIVATE_KEY|ACCESS_KEY)\s*=\s*([^\s,;]+)"
+        r"(?i)\b(?:[A-Z][A-Z0-9_]*)?(?:PASSWORD|PASSWD|TOKEN|SECRET|API_KEY|PRIVATE_KEY|ACCESS_KEY)\s*=\s*([^\s,;]+)"
     ),
 }
 
@@ -79,7 +79,7 @@ def redact_secret_text(content: str, *, enabled: bool | None = None) -> str:
         elif name == "credential_assignment":
             text = pattern.sub(
                 lambda match: (
-                    match.group(0)[: match.group(0).find(match.group(1))]
+                    match.group(0)[: match.start(1) - match.start()]
                     + "<redacted:credential_assignment>"
                 ),
                 text,

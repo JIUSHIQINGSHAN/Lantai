@@ -43,7 +43,7 @@ def _has_column(conn, table: str, column: str) -> bool:
 
 # 单一真源：迁移链的目标版本。没有它就没法判断「跑到头了没有」——
 # 原来最高版本硬编码散落在 25 个 `if user_version < N` 里。
-TARGET_SCHEMA_VERSION = 49
+TARGET_SCHEMA_VERSION = 50
 
 # 本次进程内记录到的失败跳（version, error）。健康检查与运维查询用。
 _MIGRATION_FAILURES: list[dict] = []
@@ -1322,6 +1322,20 @@ def _migrate_v49(conn) -> None:
     logger.info("Migrated v49: SkillCrystal 按租户/联邦/用户/Agent/范围复合唯一")
 
 
+def _migrate_v50(conn) -> None:
+    """Add version-bound shadow receipts without claiming legacy evidence."""
+    from sqlalchemy.dialects import sqlite as sa_sqlite
+    from sqlalchemy.schema import CreateIndex, CreateTable
+
+    from lantai.models.tables import SkillShadowReport
+
+    table = SkillShadowReport.__table__
+    dialect = sa_sqlite.dialect()
+    conn.execute(str(CreateTable(table, if_not_exists=True).compile(dialect=dialect)))
+    for index in sorted(table.indexes, key=lambda value: value.name):
+        conn.execute(str(CreateIndex(index, if_not_exists=True).compile(dialect=dialect)))
+
+
 MIGRATIONS = [
     (2, _migrate_v2),
     (3, _migrate_v3),
@@ -1371,6 +1385,7 @@ MIGRATIONS = [
     (47, _migrate_v47),
     (48, _migrate_v48),
     (49, _migrate_v49),
+    (50, _migrate_v50),
 ]
 
 

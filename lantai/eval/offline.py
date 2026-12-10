@@ -53,7 +53,34 @@ def _install_otel_stub() -> None:
 _install_otel_stub()
 
 
-def run_offline_eval(dataset: dict | None = None, top_k: int = 5, judge: str = "off") -> dict:
+def run_offline_eval(
+    dataset: dict | None = None, top_k: int = 5, judge: str = "off", *, repeats: int = 1
+) -> dict:
+    from lantai.eval.intervals import summarize_repeats
+
+    if type(repeats) is not int or repeats < 1:
+        raise ValueError("repeats must be a positive integer")
+    runs = [_run_offline_once(dataset, top_k, judge) for _ in range(repeats)]
+    if repeats == 1:
+        return runs[0]
+    keys = [
+        (section, key)
+        for section in ("metrics", "answer")
+        for key, value in runs[0][section].items()
+        if type(value) in (float, int)
+        and all(type(run[section].get(key)) in (float, int) for run in runs)
+    ]
+    return {
+        **runs[0],
+        "repeat_runs": runs,
+        "repeat_summary": {
+            f"{section}.{key}": summarize_repeats([run[section][key] for run in runs])
+            for section, key in keys
+        },
+    }
+
+
+def _run_offline_once(dataset: dict | None, top_k: int, judge: str) -> dict:
     """临时库 + 仅外部依赖 mock 的确定性评测运行。
 
     judge：回答层判官（"rule" 离线确定性；"llm" 需真实 API，离线门禁勿用）。

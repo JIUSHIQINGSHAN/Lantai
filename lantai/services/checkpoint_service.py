@@ -21,6 +21,7 @@ from sqlmodel import delete, select
 from lantai.core.settings import settings
 from lantai.core.time import iso_utc, utcnow
 from lantai.models.tables import SessionCheckpoint
+from lantai.security.secret_guard import redact_secret_text
 from lantai.storage import db
 
 BLOCK_LABELS: dict[str, str] = {
@@ -60,7 +61,7 @@ def _classify_blocks(blocks) -> tuple[list[tuple[str, str]], list[tuple[str, str
         elif c.lstrip().startswith(_BACKGROUND_LOG_PREFIX):
             rejected.append((key, "后台进程通知非会话内容"))
         else:
-            valid.append((key, c.strip()[: settings.CHECKPOINT_MAX_CONTENT]))
+            valid.append((key, redact_secret_text(c.strip())[: settings.CHECKPOINT_MAX_CONTENT]))
     for key in blocks:
         if key not in BLOCK_LABELS:
             rejected.append((key, "非法 block_key（五段白名单之外）"))

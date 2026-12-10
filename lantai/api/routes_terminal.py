@@ -336,9 +336,18 @@ def update_memory(memory_id: str, req: MemoryUpdateReq, principal=Depends(get_cu
         session.close()
 
 
-@router.delete("/terminal/memory/{memory_id}")
-def delete_memory(memory_id: str, principal=Depends(get_current_user)):
+def _delete_memory_impl(memory_id: str, principal, *, require_preview: bool = False):
     """删除单条记忆（含归属校验，P0 票04；笔削：同步结果如实回报 + 无正文审计，ADR-0047）"""
+    if require_preview:
+        from lantai.services.deletion_service import delete_unaffected_source
+
+        result = delete_unaffected_source("memory", memory_id, principal=principal)
+        return {
+            "ok": result["ok"],
+            "fts_removed": True,
+            "vector_removed": memory_id not in result["vector_cleanup_pending"],
+            "warnings": result["warnings"],
+        }
     session, conn = get_db_conn()
     try:
         from lantai.core.acl import ensure_can_delete
@@ -414,6 +423,17 @@ def delete_memory(memory_id: str, principal=Depends(get_current_user)):
         }
     finally:
         session.close()
+
+
+def delete_memory(memory_id: str, principal):
+    """Preserve the direct single-memory transaction contract."""
+    return _delete_memory_impl(memory_id, principal, require_preview=False)
+
+
+@router.delete("/terminal/memory/{memory_id}")
+def delete_memory_route(memory_id: str, principal=Depends(get_current_user)):
+    """HTTP deletion requires the source-impact preview gate."""
+    return _delete_memory_impl(memory_id, principal, require_preview=True)
 
 
 def _memory_or_404(session, memory_id: str):

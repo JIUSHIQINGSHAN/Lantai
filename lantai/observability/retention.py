@@ -31,16 +31,29 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from sqlalchemy import delete as sa_delete
+from sqlalchemy import or_
+from sqlmodel import select
 
 from lantai.core.logger import logger
 from lantai.core.settings import settings
 from lantai.core.time import iso_utc, utcnow
-from lantai.models.tables import IngestEvent, LLMCallEvent, RetrievalEvent
+from lantai.models.tables import (
+    IngestEvent,
+    LLMCallEvent,
+    RetrievalEvent,
+    SkillCrystal,
+    SkillShadowReport,
+)
 
 # 观测面保留清单（门禁对账真源）：表 → 保留旋钮 / 清扫函数 / 定义模块。
 # operation_logs 的清扫是 telemetry.TelemetryWriter.prune（flush 后自调），
 # 行为以现状锁（tests/test_observability_retention.py 对照臂）钉死，不搬家。
 OBSERVABILITY_RETENTION_TABLES: dict[str, dict[str, str]] = {
+    "skillshadowreport": {
+        "knob": "SKILL_SHADOW_REPORT_RETENTION_DAYS",
+        "module": "lantai/observability/retention.py",
+        "sweep": "prune_skill_shadow_reports",
+    },
     "ingest_event": {
         "knob": "INGEST_EVENT_RETENTION_DAYS",
         "module": "lantai/observability/retention.py",
@@ -181,12 +194,48 @@ def prune_ingest_events(now: datetime | None = None) -> int:
         return 0
 
 
+def prune_skill_shadow_reports(now: datetime | None = None) -> int:
+    """Keep live assessment evidence; expire only terminal or orphan receipts."""
+    from lantai.storage import db
+
+    moment = now or utcnow()
+    days = _effective_days(settings.SKILL_SHADOW_REPORT_RETENTION_DAYS, 1, "skillshadowreport")
+    cutoff = moment - timedelta(days=days)
+    terminal = select(SkillCrystal.id).where(
+        or_(
+            SkillCrystal.shadow_state.in_(["promoted", "rejected"]),
+            SkillCrystal.status == "archived",
+        )
+    )
+    try:
+        with db.get_session() as session:
+            result = session.exec(
+                sa_delete(SkillShadowReport)
+                .where(
+                    SkillShadowReport.created_at < cutoff,
+                    or_(
+                        SkillShadowReport.crystal_id.in_(terminal),
+                        SkillShadowReport.crystal_id.not_in(select(SkillCrystal.id)),
+                    ),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            deleted = int(result.rowcount or 0)
+            session.commit()
+        _LAST_SWEEPS["skillshadowreport"] = {"rows_deleted": deleted, "pruned_at": iso_utc(moment)}
+        return deleted
+    except Exception:
+        logger.exception("观测面清扫失败（非致命）：skillshadowreport")
+        return 0
+
+
 def prune_all(now: datetime | None = None) -> dict[str, int]:
     """scheduler 挂载入口（observability_purge，每小时）：逐表清扫，返回删除数。"""
     return {
         "retrieval_event": prune_retrieval_events(now=now),
         "llm_call_event": prune_llm_call_events(now=now),
         "ingest_event": prune_ingest_events(now=now),
+        "skillshadowreport": prune_skill_shadow_reports(now=now),
     }
 
 
@@ -202,6 +251,7 @@ def retention_stats() -> dict:
         ),
         ("llm_call_event", LLMCallEvent, settings.LLM_CALL_EVENT_RETENTION_DAYS, 1),
         ("ingest_event", IngestEvent, settings.INGEST_EVENT_RETENTION_DAYS, 1),
+        ("skillshadowreport", SkillShadowReport, settings.SKILL_SHADOW_REPORT_RETENTION_DAYS, 1),
     )
     out: dict = {}
     from sqlmodel import func, select

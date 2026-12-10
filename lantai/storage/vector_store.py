@@ -1,8 +1,27 @@
 """向量存储抽象层（当前提供内嵌 ChromaDB 实现，预留存储后端扩展点）"""
 
 from abc import ABC, abstractmethod
+from threading import RLock
+from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
 
 from lantai.core.settings import settings
+
+_IDENTITY_PREFIX = "lantai:embedding:"
+# Embedded storage is a single-process deployment. Share the metadata/write
+# lock across store instances so a first write cannot observe partial identity.
+_IDENTITY_LOCK = RLock()
+
+
+def embedding_endpoint_identity(url: str) -> str:
+    """Provider identity without URL credentials, query strings or fragments."""
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    if parsed.port is not None:
+        host += f":{parsed.port}"
+    return urlunsplit((parsed.scheme.lower(), host, parsed.path.rstrip("/"), "", ""))
 
 
 class VectorStore(ABC):
@@ -46,33 +65,152 @@ class ChromaVectorStore(VectorStore):
             # Embeddings come from Lantai. Never fall back to Chroma's default model.
             embedding_function=None,
         )
+        self._identity_lock = _IDENTITY_LOCK
+        with self._identity_lock:
+            get_collection = getattr(self._client, "get_collection", None)
+            if callable(get_collection):
+                self._collection = get_collection(coll_name, embedding_function=None)
+            metadata = getattr(self._collection, "metadata", None) or {}
+            count = self._collection_count()
+            # Configuration cannot certify which model generated old vectors.
+            if not any(k.startswith(_IDENTITY_PREFIX) for k in metadata) and not count:
+                modify = getattr(self._collection, "modify", None)
+                if callable(modify):
+                    modify(
+                        metadata={
+                            **metadata,
+                            _IDENTITY_PREFIX + "version": 1,
+                            _IDENTITY_PREFIX + "model": settings.EMBED_MODEL,
+                            _IDENTITY_PREFIX + "endpoint": embedding_endpoint_identity(
+                                settings.OPENAI_BASE_URL
+                            ),
+                            _IDENTITY_PREFIX + "dimensions": 0,
+                            _IDENTITY_PREFIX + "generation": uuid4().hex,
+                        }
+                    )
+
+    def _collection_count(self) -> int:
+        count = getattr(self._collection, "count", None)
+        if callable(count):
+            return int(count())
+        return 0
+
+    def identity_status(self) -> dict:
+        """Inspect the physical collection; never certify unknown existing data."""
+        with self._identity_lock:
+            return self._inspect_identity()
+
+    def _inspect_identity(self) -> dict:
+        name = getattr(self._collection, "name", None) or "lantai_vectors"
+        get_collection = getattr(self._client, "get_collection", None)
+        if callable(get_collection):
+            self._collection = get_collection(name, embedding_function=None)
+        metadata = getattr(self._collection, "metadata", None) or {}
+        stored = {
+            name: metadata.get(_IDENTITY_PREFIX + name)
+            for name in ("version", "model", "endpoint", "dimensions", "generation")
+        }
+        expected = {
+            "model": settings.EMBED_MODEL,
+            "endpoint": embedding_endpoint_identity(settings.OPENAI_BASE_URL),
+        }
+        dimensions = stored["dimensions"]
+        complete = (
+            stored["version"] == 1
+            and all(
+                isinstance(stored[k], str) and stored[k]
+                for k in ("model", "endpoint", "generation")
+            )
+            and type(dimensions) is int
+            and dimensions >= 0
+            and (dimensions > 0 or self._collection_count() == 0)
+        )
+        state = "unknown"
+        if complete:
+            state = "compatible" if all(stored[k] == v for k, v in expected.items()) else "mismatch"
+        return {
+            "status": state,
+            "collection": self._collection.name,
+            "stored": stored,
+            "expected": expected,
+        }
+
+    def _require_identity(self, dimensions: int) -> dict:
+        identity = self.identity_status()
+        state = identity["status"]
+        if state != "compatible":
+            raise ValueError(
+                f"embedding identity {state} for collection {identity['collection']}; "
+                "向量生成身份未知或不匹配；请保留旧库并在独立新库重新生成，禁止自动冒认。"
+            )
+        stored_dimensions = identity["stored"]["dimensions"]
+        if stored_dimensions and stored_dimensions != dimensions:
+            from chromadb.errors import InvalidArgumentError
+
+            raise InvalidArgumentError(
+                f"embedding dimension mismatch: collection={stored_dimensions}, input={dimensions}"
+            )
+        return identity
 
     def add(self, ids: list[str], embeddings: list[list[float]], metadatas: list[dict]):
         if not ids:
             return
-        self._collection.upsert(ids=ids, embeddings=embeddings, metadatas=metadatas)
+        if len(embeddings) != len(ids) or not embeddings or not embeddings[0]:
+            raise ValueError("one nonempty embedding is required per id")
+        dimensions = len(embeddings[0])
+        if any(len(vector) != dimensions for vector in embeddings):
+            raise ValueError("all embedding dimensions must match")
+        with self._identity_lock:
+            identity = self._require_identity(dimensions)
+            if len(metadatas) != len(ids):
+                raise ValueError("one metadata mapping is required per id")
+            contract = {_IDENTITY_PREFIX + key: value for key, value in identity["stored"].items()}
+            contract[_IDENTITY_PREFIX + "dimensions"] = dimensions
+            tagged = [{**metadata, **contract} for metadata in metadatas]
+            self._collection.upsert(ids=ids, embeddings=embeddings, metadatas=tagged)
+            if not identity["stored"]["dimensions"]:
+                self._collection.modify(
+                    metadata={
+                        **(self._collection.metadata or {}),
+                        _IDENTITY_PREFIX + "dimensions": dimensions,
+                    }
+                )
 
     def search(
         self, query_embedding: list[float], top_k: int, filters: dict | None = None
     ) -> list[dict]:
-        kwargs = {
-            "query_embeddings": [query_embedding],
-            "n_results": top_k,
-            "include": ["distances", "metadatas"],
-        }
-        if filters:
-            kwargs["where"] = filters
-        result = self._collection.query(**kwargs)
-        if not result["ids"]:
-            return []
-        return [
-            {
-                "id": result["ids"][0][i],
-                "distance": float(result["distances"][0][i]),
-                "metadata": (result["metadatas"][0][i] or {}) if result["metadatas"] else {},
+        with self._identity_lock:
+            identity = self._require_identity(len(query_embedding))
+            kwargs = {
+                "query_embeddings": [query_embedding],
+                "n_results": top_k,
+                "include": ["distances", "metadatas"],
             }
-            for i in range(len(result["ids"][0]))
-        ]
+            if filters:
+                kwargs["where"] = filters
+            result = self._collection.query(**kwargs)
+            if not result["ids"]:
+                return []
+            rows = []
+            for i, ident in enumerate(result["ids"][0]):
+                metadata = (result["metadatas"][0][i] or {}) if result["metadatas"] else {}
+                contract = {key: metadata.get(_IDENTITY_PREFIX + key) for key in identity["stored"]}
+                if any(value is None for value in contract.values()):
+                    raise ValueError(f"embedding identity unknown for vector row {ident}")
+                if contract != identity["stored"]:
+                    raise ValueError(f"embedding identity mismatch for vector row {ident}")
+                rows.append(
+                    {
+                        "id": ident,
+                        "distance": float(result["distances"][0][i]),
+                        "metadata": {
+                            key: value
+                            for key, value in metadata.items()
+                            if not key.startswith(_IDENTITY_PREFIX)
+                        },
+                    }
+                )
+            return rows
 
     def delete(self, ids: list[str]):
         if ids:

@@ -177,6 +177,15 @@ dialog footer { justify-content: flex-end; gap: 8px; border-top: 1px solid var(-
 dialog h2 { margin: 0; font-size: 16px; }
 dialog header button { width: 32px; height: 32px; border: 0; background: transparent; color: var(--muted); font-size: 20px; }
 #dialogBody, #connectionForm > label { margin: 14px 16px; }
+#deletionDialog { width: min(720px, calc(100vw - 28px)); max-height: min(84vh, 760px); }
+#deletionImpact { margin: 14px 16px; max-height: min(55vh, 480px); overflow: auto; overflow-wrap: anywhere; }
+#deletionImpact ul { display: grid; gap: 10px; margin: 12px 0; padding-left: 22px; }
+#deletionImpact li { padding: 0 0 10px; border-bottom: 1px solid var(--line); }
+#deletionImpact p { margin: 5px 0; white-space: pre-wrap; }
+#deletionImpact .muted { font-size: 12px; }
+#deletionDialog footer { flex-wrap: wrap; }
+#deletionDialog footer button { min-height: 40px; }
+#deletionDialog footer .secondary-button { border-color: var(--line); background: transparent; color: var(--ink); }
 .form-field span { display: block; margin-bottom: 6px; color: var(--muted); font-size: 11px; }
 .form-field input, .form-field textarea, .form-field select { width: 100%; min-height: 38px; padding: 8px 9px; }
 .check-field { display: flex; align-items: center; gap: 8px; }

@@ -44,12 +44,15 @@ def test_legacy_collection_name_wins_without_creating_new_collection(tmp_path, m
     assert store._collection.metadata == {"migration_fixture": "legacy-name"}
     assert [c.name for c in client.list_collections()] == ["remembrance_vectors"]
     assert store.has("existing")
-    assert store.search([1.0, 0.0, 0.0], 10)[0]["distance"] == pytest.approx(0, abs=1e-6)
+    # ADR-0108: a legacy name is preserved, but its generator is not inferred.
+    with pytest.raises(ValueError, match="embedding identity unknown"):
+        store.search([1.0, 0.0, 0.0], 10)
+    assert store._collection.metadata == {"migration_fixture": "legacy-name"}
 
 
 def test_real_crud_cosine_numpy_results_and_missing_metadata(store):
     store.add(["x", "y"], [[2.0, 0.0, 0.0], [0.0, 3.0, 0.0]], [{"lane": "fact"}] * 2)
-    store._collection.add(ids=["no-meta"], embeddings=[[-4.0, 0.0, 0.0]])
+    store.add(["no-meta"], [[-4.0, 0.0, 0.0]], [{}])
     raw = store._collection.get(ids=["x"], include=["embeddings"])
     assert isinstance(raw["embeddings"], np.ndarray)
     np.testing.assert_array_equal(raw["embeddings"], [[2.0, 0.0, 0.0]])

@@ -4,7 +4,6 @@ from lantai.core.auth import Principal, get_current_user, require_admin
 from lantai.models.schemas import SourceReq
 from lantai.services.source_service import (
     add_source,
-    delete_document,
     list_candidates,
     list_sources,
     run_ingest,
@@ -65,33 +64,13 @@ def list_candidates_route(
 
 @router.delete("/documents/{document_id}")
 def delete_document_route(document_id: str, principal=Depends(get_current_user)):
-    """级联删除文档及其独占派生记忆。
+    """Delete an unaffected document; derived records need explicit confirmation."""
+    from lantai.services.deletion_service import delete_unaffected_source
 
-    归属（票 `.scratch/readside-gaps/18`）：**两道校验管的不是同一行**——
-    本路由这道校验 `RawDocument` 行的 `user_id` / `tenant_id`（票 04 既有），
-    service 那道校验**级联目标记忆行**的归属。边的另一端是另一张表的另一行，
-    前者够不着后者。别让后来人以为重复就删掉其中一道。
-
-    403 语义在路由边界翻译（同 `routes_evolution._ok_or_raise`）：service 契约
-    是 dict，形状不能动；HTTP 客户端看到的必须是 403 而不是 200 + ok:false。
-    """
-    from fastapi import HTTPException
-    from sqlmodel import select
-
-    from lantai.core.acl import ensure_can_delete
-    from lantai.models.tables import RawDocument
-    from lantai.storage.db import get_session
-
-    with get_session() as s:
-        doc = s.exec(select(RawDocument).where(RawDocument.id == document_id)).first()
-        if doc:
-            ensure_can_delete(
-                principal, resource_user_id=doc.user_id, resource_tenant_id=doc.tenant_id
-            )
-    out = delete_document(document_id, principal=principal)
-    if isinstance(out, dict) and out.get("ok") is False:
-        reason = str(out.get("reason") or "operation failed")
-        if reason.startswith("forbidden"):
-            raise HTTPException(403, reason)
-        raise HTTPException(404, reason)
-    return out
+    try:
+        delete_unaffected_source("document", document_id, principal=principal)
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        # The legacy document route treats an already absent document as success.
+    return {"ok": True, "deleted_document_id": document_id, "deleted_memories": 0}

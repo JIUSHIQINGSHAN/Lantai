@@ -219,7 +219,6 @@ _PRE_LLM_BLOCK_EXIT_REASON = "blocked_by_plugin_pre_llm_call"
 # 环境变量 / 仓库根 .env 的 LANTAI_HOOK_READONLY_PLATFORMS 可覆盖（逗号分隔；
 # 显式写成空值 = 关闭 platform 隔离；后台通知来源仍只读）。
 _READONLY_PLATFORMS_DEFAULT = frozenset({"cron", "subagent"})
-_READONLY_TURN_ORIGINS = frozenset({"process_notification", "delegation_result"})
 _plugin_ctx: object | None = None
 
 
@@ -244,7 +243,8 @@ def _is_readonly_turn(kwargs: dict) -> bool:
     """非主会话或主会话内的后台通知轮只读，仍保留检索和注入。
 
     Hermes v0.23.5+ 的通知轮可能仍带 cli / desktop platform；旧版没有
-    turn_origin 方法，或返回其他来源时，沿用原有 platform 判断。
+    宿主返回任意非空字符串来源时只读，避免新增后台来源漏写。
+    旧版没有 turn_origin 方法、来源为空或类型不合格时，沿用 platform 判断。
     """
     try:
         turn_origin = getattr(_plugin_ctx, "turn_origin", None)
@@ -252,7 +252,7 @@ def _is_readonly_turn(kwargs: dict) -> bool:
     except Exception:
         logger.warning("lantai-hook: 轮次来源接口不可用，沿用 platform 判断")
         origin = None
-    if isinstance(origin, str) and origin in _READONLY_TURN_ORIGINS:
+    if isinstance(origin, str) and origin:
         return True
     platform = kwargs.get("platform")
     if not isinstance(platform, str):

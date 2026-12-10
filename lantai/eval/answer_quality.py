@@ -11,6 +11,7 @@
 """
 
 from lantai.core.logger import logger
+from lantai.eval.intervals import cluster_bootstrap
 from lantai.llm.client import chat_json
 from lantai.services.prompt_service import get_prompt
 
@@ -96,7 +97,21 @@ def compute_answer_metrics(per_query: list[dict]) -> dict:
     for cat, stat in by_category.items():
         stat["hit_rate"] = round(stat["hit_points"] / stat["points"], 4) if stat["points"] else None
     overall = round(total_hit / total_points, 4) if total_points else None
+    rows = [
+        {"question": i, "hits": q["answer"]["hit_points"], "points": q["answer"]["points"]}
+        for i, q in enumerate(per_query or [])
+        if q.get("answer")
+        and q["answer"].get("hit_rate") is not None
+        and q["answer"].get("points", 0) > 0
+    ]
+    interval = cluster_bootstrap(
+        rows,
+        "question",
+        lambda sample: sum(r["hits"] for r in sample) / sum(r["points"] for r in sample),
+    )
     return {
+        "overall_hit_rate_ci": interval,
+        "low_power": scored < 30,
         "scored_queries": scored,
         "overall_hit_rate": overall,
         "by_category": by_category,
