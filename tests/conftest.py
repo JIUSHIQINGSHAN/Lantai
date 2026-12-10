@@ -572,6 +572,15 @@ def _isolate_data_dir(tmp_path_factory):
     engine.dispose()
 
 
+@pytest.fixture(autouse=True)
+def _own_chroma_clients(_isolate_data_dir):
+    """Close real clients created by this test after its dependent fixtures finish."""
+    from tests.support.chroma_lifecycle import owned_chroma_clients
+
+    with owned_chroma_clients():
+        yield
+
+
 # ── 外部 LLM 调用统一替身（票 01，方案甲）──────────────────────
 # 背景：本地 .env 有真 OPENAI_API_KEY，CI 只有 conftest 的假 key "test-key"。
 # 未 patch 的 embed/chat_json 绑定因此**真连 API**：本地成功走主路径，CI 拿
