@@ -140,8 +140,8 @@ def _principal(user_id="u1", role="user", lanes=("general",)):
 
 
 @pytest.fixture()
-def client(engine):
-    with TestClient(app) as c:
+def client(engine, request):
+    with TestClient(app, raise_server_exceptions=getattr(request, "param", True)) as c:
         yield c
     app.dependency_overrides.pop(get_current_user, None)
 
@@ -458,20 +458,55 @@ class TestDelete:
             assert _fts_hits(conn, "待删除的隐私内容") == []
         assert mid not in fake_vs.ids
 
+    @pytest.mark.parametrize("client", [False], indirect=True)
     def test_delete_fts_failure_visible_in_response(self, engine, fake_vs, client):
-        """FTS 清理失败必须出现在响应（旧 remove_fts 不存在被 except 静默吞的隐患修复）。"""
-        mid = _add(engine, "删除时FTS故障的记忆")
+        """ADR-0109：HTTP 删除遇 FTS 故障整笔回滚，恢复后可安全重试。"""
+        content = "删除时FTS故障的记忆"
+        mid = _add(engine, content)
+        fake_vs.ids.add(mid)
         app.dependency_overrides[get_current_user] = lambda: _principal("u1")
-        with patch("lantai.storage.fts.sync_fts", side_effect=RuntimeError("fts down")):
-            resp = client.delete(f"/terminal/memory/{mid}")
-        body = resp.json()
-        assert body["ok"] and body["fts_removed"] is False and body["warnings"]
+        with engine.begin() as conn:
+            # FTS virtual tables reject triggers; their content storage is real SQLite.
+            conn.exec_driver_sql(
+                "CREATE TRIGGER reject_fts_delete BEFORE DELETE ON memory_fts_content "
+                "BEGIN SELECT RAISE(ABORT, 'synthetic fts failure'); END"
+            )
+
+        resp = client.delete(f"/terminal/memory/{mid}")
+
+        assert resp.status_code == 500, resp.text
         with Session(engine) as s:
-            assert s.get(MemoryItem, mid) is None  # 主语义完成
+            item = s.get(MemoryItem, mid)
+            assert (item.content, item.status, item.version) == (content, "active", 1)
+            assert (
+                s.exec(select(MemoryAuditEvent).where(MemoryAuditEvent.memory_id == mid)).all()
+                == []
+            )
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT memory_id, content FROM memory_fts").all() == [
+                (mid, content)
+            ]
+            assert _fts_hits(conn, "删除时FTS故障") == [mid]
+        assert fake_vs.ids == {mid}
+        assert fake_vs.deleted == []
+
+        with engine.begin() as conn:
+            conn.exec_driver_sql("DROP TRIGGER reject_fts_delete")
+        retry = client.delete(f"/terminal/memory/{mid}")
+        assert retry.status_code == 200, retry.text
+        body = retry.json()
+        assert body["ok"] and body["fts_removed"] and body["vector_removed"]
+        assert body["warnings"] == []
+        with Session(engine) as s:
+            assert s.get(MemoryItem, mid) is None
             assert (
                 len(s.exec(select(MemoryAuditEvent).where(MemoryAuditEvent.memory_id == mid)).all())
                 == 1
             )
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT memory_id, content FROM memory_fts").all() == []
+        assert fake_vs.ids == set()
+        assert fake_vs.deleted == [mid]
 
     def test_all_six_actions_audited(self, engine, fake_vs, fake_embed, client):
         """五服务操作 + 路由删除，审计 action 全枚举覆盖。"""
