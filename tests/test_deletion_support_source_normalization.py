@@ -208,6 +208,145 @@ def test_edge_only_support_normalizes_only_known_owned_rows(param_env, source_ki
 
 
 @pytest.mark.parametrize("source_kind", ["candidate", "chunk"])
+@pytest.mark.parametrize(
+    "parent_state",
+    [
+        "foreign_user",
+        "foreign_tenant",
+        "foreign_agent",
+        "ownerless",
+        "missing",
+        "memory_alias",
+        "archived",
+        "retired",
+    ],
+)
+def test_untrusted_support_parent_requires_review_instead_of_deletion(
+    param_env, source_kind, parent_state
+):
+    factory, engine = param_env
+    _seed_edge_only_support(factory, source_kind, "same")
+    with factory() as session:
+        parent = session.get(RawDocument, "synthetic-independent")
+        if parent_state in {"missing", "memory_alias", "archived", "retired"}:
+            session.delete(parent)
+            if parent_state != "missing":
+                session.add(
+                    MemoryItem(
+                        id=parent.id,
+                        content=parent.content,
+                        user_id=parent.user_id,
+                        tenant_id=parent.tenant_id,
+                        agent_id=parent.agent_id,
+                        status="archived" if parent_state == "archived" else "active",
+                        lifecycle_status="retired" if parent_state == "retired" else "active",
+                    )
+                )
+        else:
+            field = {
+                "foreign_user": "user_id",
+                "foreign_tenant": "tenant_id",
+                "foreign_agent": "agent_id",
+                "ownerless": "user_id",
+            }[parent_state]
+            setattr(parent, field, None if parent_state == "ownerless" else "synthetic-stranger")
+            session.add(parent)
+        session.commit()
+
+    preview = preview_deletion("memory", "synthetic-root", principal=_PRINCIPAL, engine=engine)
+
+    assert {row["id"]: row["disposition"] for row in preview["affected"]} == {
+        "synthetic-derived": "review_required"
+    }
+    result = apply_deletion(
+        "memory",
+        "synthetic-root",
+        action="delete",
+        preview_token=preview["preview_token"],
+        principal=_PRINCIPAL,
+        confirm=True,
+        engine=engine,
+    )
+
+    assert result["deleted"] == ["synthetic-root"]
+    assert result["retracted"] == ["synthetic-derived"]
+    assert result["preserved"] == []
+    assert result["review_required"] == ["synthetic-derived"]
+    with factory() as session:
+        derived = session.get(MemoryItem, "synthetic-derived")
+        assert derived.content == "synthetic independently witnessed claim"
+        assert derived.status == "retracted"
+
+
+@pytest.mark.parametrize("source_kind", ["candidate", "chunk"])
+@pytest.mark.parametrize(
+    ("parent_state", "change"),
+    [
+        ("same", "content"),
+        ("same", "owner"),
+        ("foreign", "content"),
+        ("foreign", "owner"),
+        ("ownerless", "content"),
+        ("missing", "appearance"),
+    ],
+)
+def test_support_parent_change_invalidates_confirmation(
+    param_env, source_kind, parent_state, change
+):
+    factory, engine = param_env
+    _seed_edge_only_support(factory, source_kind, "same")
+    with factory() as session:
+        parent = session.get(RawDocument, "synthetic-independent")
+        if parent_state == "missing":
+            session.delete(parent)
+        else:
+            if parent_state == "foreign":
+                parent.user_id = "synthetic-stranger"
+            elif parent_state == "ownerless":
+                parent.user_id = None
+            session.add(parent)
+        session.commit()
+    preview = preview_deletion("memory", "synthetic-root", principal=_PRINCIPAL, engine=engine)
+
+    with factory() as session:
+        parent = session.get(RawDocument, "synthetic-independent")
+        if change == "appearance":
+            parent = RawDocument(
+                id="synthetic-independent",
+                source_type="synthetic",
+                source_id="synthetic-independent",
+                url="",
+                title="Synthetic newly found parent",
+                content="synthetic independently witnessed claim",
+                content_hash="synthetic-new-parent-hash",
+                user_id=_PRINCIPAL.user_id,
+                tenant_id=_PRINCIPAL.tenant_id,
+                agent_id=_PRINCIPAL.agent_id,
+            )
+        elif change == "owner":
+            parent.user_id = "synthetic-changed-owner"
+        else:
+            parent.content = "synthetic changed parent text"
+        session.add(parent)
+        session.commit()
+
+    with pytest.raises(ValueError, match="preview changed"):
+        apply_deletion(
+            "memory",
+            "synthetic-root",
+            action="delete",
+            preview_token=preview["preview_token"],
+            principal=_PRINCIPAL,
+            confirm=True,
+            engine=engine,
+        )
+
+    with factory() as session:
+        assert session.get(MemoryItem, "synthetic-root").status == "active"
+        assert session.get(MemoryItem, "synthetic-derived").status == "active"
+
+
+@pytest.mark.parametrize("source_kind", ["candidate", "chunk"])
 def test_edge_only_support_change_invalidates_confirmation(param_env, source_kind):
     factory, engine = param_env
     _seed_edge_only_support(factory, source_kind, "same")

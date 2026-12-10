@@ -187,13 +187,17 @@ def _preview(session, kind: str, source_id: str, principal) -> dict:
         for ref in list(refs):
             candidate = candidates.get(ref)
             if candidate is not None and _same_owner(candidate, memory):
-                refs.discard(ref)
-                refs.add(candidate.document_id)
+                document = documents.get(candidate.document_id)
+                if document is not None and _same_owner(document, memory):
+                    refs.discard(ref)
+                    refs.add(candidate.document_id)
                 refs |= _origin_refs(candidate)
             chunk = chunks.get(ref)
             if chunk is not None and _same_owner(chunk, memory):
-                refs.discard(ref)
-                refs.add(chunk.document_id)
+                document = documents.get(chunk.document_id)
+                if document is not None and _same_owner(document, memory):
+                    refs.discard(ref)
+                    refs.add(chunk.document_id)
 
     # Anything reachable from the removed premise cannot itself be an
     # independent witness, including a cyclic or indirectly dependent source.
@@ -300,6 +304,14 @@ def _preview(session, kind: str, source_id: str, principal) -> dict:
         )
     }
     raw_relevant = {ref for ident in reachable for ref in raw_sources.get(ident, set())}
+    # Untrusted parent rows remain relevant to confirmation even when their
+    # child IDs must stay unresolved for conservative review.
+    relevant |= {
+        row.document_id
+        for rows in (candidates, chunks)
+        for ident, row in rows.items()
+        if ident in raw_relevant
+    }
     if kind == "document":
         raw_relevant.update(row.id for row in chunks.values() if row.document_id == source_id)
         raw_relevant.update(row.id for row in candidates.values() if row.document_id == source_id)
