@@ -1044,6 +1044,7 @@ def delete_memory(memory_id: str, principal=None) -> dict:
     形状不能动），403 语义在路由边界由 `_ok_or_raise` 翻译（同 `rollback`）。
     """
     with db.get_session() as s:
+        s.connection().exec_driver_sql("BEGIN IMMEDIATE")
         mem = s.get(MemoryItem, memory_id)
         if not mem:
             return {"ok": False, "reason": "memory missing"}
@@ -1062,10 +1063,37 @@ def delete_memory(memory_id: str, principal=None) -> dict:
             except HTTPException as exc:
                 return {"ok": False, "reason": f"forbidden: {exc.detail}"}
         # 完璧级联（X-01）：事实与记忆同一事务删除；任何一步失败整体回滚，记忆不删
-        from lantai.services.record_ops_service import purge_facts_for_memory
+        from lantai.services.record_ops_service import (
+            audit_event,
+            purge_facts_for_memory,
+            sync_vector_delete,
+        )
+        from lantai.storage.memory_copies import (
+            invalidate_deleted_source_proposal,
+            memory_copy_rows,
+        )
 
         try:
+            copies = memory_copy_rows(s, {memory_id})
+            for row in [*copies["evidence"], *copies["proposal"]]:
+                if not row.user_id or any(
+                    (getattr(row, key, None) or "") != (getattr(mem, key, None) or "")
+                    for key in ("user_id", "tenant_id", "agent_id")
+                ):
+                    raise ValueError("linked copy owner is unknown or does not match")
             purge_facts_for_memory(s, memory_id)
+            for kind, rows in copies.items():
+                for row in rows:
+                    if kind == "proposal":
+                        invalidate_deleted_source_proposal(
+                            s,
+                            row,
+                            source_id=memory_id,
+                            actor=getattr(principal, "user_id", None) or "",
+                        )
+                    else:
+                        s.delete(row)
+            s.exec(delete(MemoryCheckpoint).where(MemoryCheckpoint.memory_id == memory_id))
             # 票 38：该记忆为任一端的全部 MemoryEdge 同事务清理——边表无外键
             # 约束（tables.py:311-325），清理靠应用层；悬空边对 admin/内部读面
             # （MCP list_edges/CLI/worker）永久可见且是边数统计噪声。双端范式
@@ -1078,6 +1106,15 @@ def delete_memory(memory_id: str, principal=None) -> dict:
                     )
                 )
             )
+            audit_event(
+                s,
+                memory_id=memory_id,
+                action="delete",
+                actor=getattr(principal, "user_id", None) or "",
+                reason="internal_memory_deletion",
+                content=mem.content,
+                version_at=mem.version,
+            )
             s.delete(mem)
             sync_fts(s, memory_id, None)
             s.commit()
@@ -1086,5 +1123,11 @@ def delete_memory(memory_id: str, principal=None) -> dict:
             logger.exception("delete_memory %s: 级联删除失败，已整体回滚", memory_id)
             return {"ok": False, "reason": f"cascade delete failed, rolled back: {exc}"}
     # 向量库在 SQL 提交成功后再删：SQL 回滚时向量仍在，三处保持一致
-    delete_memory_item(memory_id)
-    return {"ok": True}
+    vector_removed = sync_vector_delete(memory_id)
+    return {
+        "ok": True,
+        "vector_cleanup_pending": [] if vector_removed else [memory_id],
+        "warnings": []
+        if vector_removed
+        else ["vector cleanup incomplete; SQL status remains authoritative"],
+    }

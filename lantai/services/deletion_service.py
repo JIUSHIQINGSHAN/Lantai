@@ -9,6 +9,7 @@ from sqlmodel import delete, or_, select
 from lantai.core.acl import ensure_can_delete
 from lantai.core.time import utcnow
 from lantai.models.tables import (
+    ConflictEvent,
     ConversationJob,
     ConversationMessage,
     DocumentChunk,
@@ -18,10 +19,12 @@ from lantai.models.tables import (
     MemoryEdge,
     MemoryItem,
     MemoryProposal,
+    MemoryUsageFeedback,
     RawDocument,
 )
 from lantai.storage import db
 from lantai.storage.fts import sync_fts
+from lantai.storage.memory_copies import invalidate_deleted_source_proposal, memory_copy_rows
 
 _KINDS = {"memory": MemoryItem, "document": RawDocument, "message": ConversationMessage}
 _ARTIFACT_KINDS = {
@@ -30,6 +33,8 @@ _ARTIFACT_KINDS = {
     "candidate": MemoryCandidate,
     "proposal": MemoryProposal,
     "evidence": Evidence,
+    "feedback": MemoryUsageFeedback,
+    "conflict": ConflictEvent,
 }
 
 
@@ -96,13 +101,14 @@ def _preview(session, kind: str, source_id: str, principal) -> dict:
     artifact_rows = {}
     artifacts = {}
 
-    def register(artifact_kind, row, reason=""):
-        if not row.user_id:
+    def register(artifact_kind, row, reason="", *, owner=None):
+        owner = row if owner is None else owner
+        if not owner.user_id:
             reason = "owner_unknown"
-        elif not _same_owner(row, root):
+        elif not _same_owner(owner, root):
             reason = "owner_mismatch"
         else:
-            _authorize(principal, row)
+            _authorize(principal, owner)
         key = (artifact_kind, row.id)
         artifact_rows[key] = row
         artifacts[key] = {
@@ -251,13 +257,17 @@ def _preview(session, kind: str, source_id: str, principal) -> dict:
     }
     if kind == "memory":
         disposed_memories.add(source_id)
-    evidence = (
-        session.exec(select(Evidence).where(Evidence.source_memory_id.in_(disposed_memories))).all()
-        if disposed_memories
-        else []
-    )
+    copies = memory_copy_rows(session, disposed_memories)
+    evidence = copies["evidence"]
     for row in evidence:
         register("evidence", row)
+    # These legacy child tables have no independent ownership columns. Their
+    # exact memory_id supplies the already-authorized authoritative owner.
+    for artifact_kind in ("feedback", "conflict"):
+        for row in copies[artifact_kind]:
+            register(artifact_kind, row, owner=memories[row.memory_id])
+    for row in copies["proposal"]:
+        register("proposal", row)
     disposed_refs = premises | disposed_memories | {row.id for row in evidence}
     for row in session.exec(select(MemoryProposal)).all():
         if (
@@ -301,6 +311,14 @@ def _preview(session, kind: str, source_id: str, principal) -> dict:
         "source_id": source_id,
         "records": [records[k].model_dump(mode="json") for k in sorted(relevant) if k in records],
         "jobs": [job.model_dump(mode="json") for job in sorted(jobs, key=lambda row: row.id)],
+        "checkpoints": [
+            checkpoint.model_dump(mode="json")
+            for checkpoint in session.exec(
+                select(MemoryCheckpoint)
+                .where(MemoryCheckpoint.memory_id.in_(disposed_memories))
+                .order_by(MemoryCheckpoint.id)
+            )
+        ],
         "candidates": [
             candidates[k].model_dump(mode="json") for k in sorted(raw_relevant) if k in candidates
         ],
@@ -496,13 +514,9 @@ def apply_deletion(
         for artifact in preview["artifacts"]:
             row = session.get(_ARTIFACT_KINDS[artifact["kind"]], artifact["id"])
             if artifact["kind"] == "proposal":
-                row.proposed_patch, row.reason, row.provenance = {}, "", {}
-                if row.status in {"pending", "approved"}:
-                    row.status = "rejected"
-                    row.decided_by = principal.user_id or ""
-                    row.decided_at = utcnow()
-                row.decision_reason = f"source_deleted:{source_id}"
-                session.add(row)
+                invalidate_deleted_source_proposal(
+                    session, row, source_id=source_id, actor=principal.user_id or ""
+                )
             else:
                 session.delete(row)
         removed = set(deleted) | {source_id}
