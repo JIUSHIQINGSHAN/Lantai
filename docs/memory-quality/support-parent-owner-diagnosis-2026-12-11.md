@@ -32,7 +32,8 @@ invalidate previous confirmation. No stored ownership or source data is repaired
 
 ## Verification
 
-Interpreter: `D:/AI_Cache/lantai-development/env-suggestions-codex-20261211/Scripts/python.exe`.
+Interpreter: the task's frozen Python 3.14.7 environment. Its machine-specific
+path is recorded only in the ignored execution logs.
 Runner: the closeout worktree's isolated run_checks.py with this worktree
 selected via --project and a fresh synthetic data directory.
 Target: `tests/test_deletion_support_source_normalization.py` only.
