@@ -65,6 +65,7 @@ def _synthetic_environment(root: Path):
             stack.enter_context(patch.object(db, "engine", engine))
             stack.enter_context(patch.object(hybrid, "embed", embed_for_eval))
             store = vector_store.ChromaVectorStore()
+            stack.callback(store._client.close)
             stack.enter_context(patch.object(vector_store, "_store", store))
             yield engine, store
     finally:

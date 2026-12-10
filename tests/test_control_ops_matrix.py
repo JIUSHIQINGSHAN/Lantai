@@ -72,6 +72,24 @@ def test_real_control_matrix_measures_fifteen_supported_cells(tmp_path):
     assert {name: getattr(settings, name) for name in original_settings} == original_settings
 
 
+def test_matrix_releases_chroma_path_for_independent_reopen(tmp_path):
+    import chromadb
+    from chromadb.config import Settings as ChromaSettings
+
+    directory = tmp_path / "reopen-matrix"
+    report = run_control_matrix(directory)
+    assert report["all_supported_passed"] is True
+
+    reopened = chromadb.PersistentClient(
+        path=str(directory / "chroma"),
+        settings=ChromaSettings(anonymized_telemetry=False, allow_reset=True),
+    )
+    try:
+        assert reopened.get_collection("lantai_vectors").count() == 3
+    finally:
+        reopened.close()
+
+
 @pytest.mark.parametrize("kind", ["file", "populated"])
 def test_matrix_refuses_existing_data_before_opening_it(tmp_path, kind):
     directory = tmp_path / "existing"
