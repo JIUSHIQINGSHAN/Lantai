@@ -45,7 +45,7 @@ def test_search_refuses_unverified_rows_without_rewriting_them(identity_env, dam
 
 
 @pytest.mark.parametrize("damage", ["model", "row_missing", "row_generation"])
-def test_mismatch_trace_states_why_keyword_fallback_was_used(tmp_path, monkeypatch, damage):
+def test_mismatch_trace_states_why_keyword_fallback_was_used(tmp_path, damage):
     from lantai.core.acl import Principal
     from lantai.eval.deterministic_embed import embed_for_eval
     from lantai.eval.deterministic_env import staged_deterministic_env
@@ -55,7 +55,9 @@ def test_mismatch_trace_states_why_keyword_fallback_was_used(tmp_path, monkeypat
     from lantai.storage.fts import sync_fts
     from lantai.storage.vector_store import get_vector_store
 
-    with staged_deterministic_env(tmp_path):
+    original_model = settings.EMBED_MODEL
+    # Undo the mismatch before the staged environment restores its model.
+    with staged_deterministic_env(tmp_path), pytest.MonkeyPatch.context() as monkeypatch:
         owner = Principal(user_id="synthetic-owner")
         with db.get_session() as session:
             item = MemoryItem(id="trace-one", user_id=owner.user_id, content="合成设备维护")
@@ -89,6 +91,7 @@ def test_mismatch_trace_states_why_keyword_fallback_was_used(tmp_path, monkeypat
         assert vector_step["vector_disabled_reason"] == (
             "embed_identity_unknown" if damage == "row_missing" else "embed_model_mismatch"
         )
+    assert original_model == settings.EMBED_MODEL
 
 
 def test_identity_persists_and_same_dimension_model_change_refuses(identity_env, monkeypatch):
