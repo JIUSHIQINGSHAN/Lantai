@@ -72,6 +72,35 @@ def _verified_crystal(session_factory) -> str:
     return crystal_id
 
 
+def test_numeric_commands_keep_exact_steps_across_registration_and_publication(param_env):
+    factory, _ = param_env
+    steps = ["7z t archive.7z", "2to3 -w folder", "1. Keep this literal prefix"]
+    draft = CrystalDraft("numeric-command-steps", "维护归档时", steps, 1, 0)
+    owner = TongpaoEngine(principal=_principal("agent-a"))
+    ident = owner.register_crystal(draft)
+
+    assert owner.register_crystal(draft) == ident
+    evaluation = owner.evaluate_crystal(ident)
+    assert evaluation["steps"] == steps
+    for index, actor in enumerate(("agent-a", "agent-b", "agent-a")):
+        TongpaoEngine(principal=_principal(actor)).record_shadow_result(
+            ident,
+            agent_id=actor,
+            success=True,
+            verification_hash=evaluation["verification_hash"],
+            execution_id=f"numeric-steps-{index}",
+        )
+    result = owner.promote_crystal(ident)
+
+    assert result["ok"] is True
+    with factory() as session:
+        memory = session.get(MemoryItem, result["memory_id"])
+        assert memory.structure["steps"] == steps
+        assert "1. 7z t archive.7z\n2. 2to3 -w folder\n3. 1. Keep this literal prefix" in (
+            memory.content
+        )
+
+
 @pytest.mark.parametrize(
     "step",
     [

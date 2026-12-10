@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -582,8 +583,11 @@ class TongpaoEngine:
     def _steps_from_procedure(procedure: str) -> list[str]:
         steps: list[str] = []
         for line in (procedure or "").splitlines():
-            clean = line.strip().lstrip("-*• ")
-            clean = clean.lstrip("0123456789.、) ").strip()
+            clean = line.strip()
+            if re.match(r"^[-*•]\s+", clean):
+                clean = re.sub(r"^[-*•]\s+", "", clean, count=1)
+            else:
+                clean = re.sub(r"^\d+[.、)]\s+", "", clean, count=1)
             if clean:
                 steps.append(clean)
         return steps

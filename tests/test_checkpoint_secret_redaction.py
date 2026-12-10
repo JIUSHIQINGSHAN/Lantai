@@ -16,8 +16,19 @@ from lantai.services.checkpoint_service import (
 def test_checkpoint_and_query_redaction(param_env, monkeypatch, enabled):
     factory, _ = param_env
     monkeypatch.setattr(settings, "SECRET_GUARD_REDACT", enabled)
-    secrets = ["sk-" + "a" * 24, "ghp_" + "b" * 25, "synthetic_password"]
-    text = "核查连接 postgres://demo:synthetic_password@localhost/db " + " ".join(secrets[:2])
+    secrets = [
+        "sk-" + "a" * 24,
+        "ghp_" + "b" * 25,
+        "synthetic_password",
+        "synthetic-canary",
+        "synthetic-password",
+        "synthetic-token",
+    ]
+    text = (
+        "核查连接 postgres://demo:synthetic_password@localhost/db "
+        + " ".join(secrets[:2])
+        + " API_KEY=synthetic-canary PASSWORD=synthetic-password TOKEN=synthetic-token"
+    )
     write_session_checkpoint("redaction-session", {"cp_active_intent": text})
     checkpoint = get_checkpoint("redaction-session")
     assert checkpoint is not None
