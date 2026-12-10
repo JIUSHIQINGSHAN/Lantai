@@ -1,0 +1,424 @@
+{
+  "fixture_version": "synthetic-delete-residue-cases-v1",
+  "storage": "real SQLite/FTS and Chroma; deterministic external embeddings",
+  "cases": [
+    {
+      "id": "user_http_confirmed",
+      "source": "raw_user_write",
+      "entry": "legacy_http_then_confirmed_memory_deletion",
+      "marker": "SYNTHETIC-RESIDUE-USER_HTTP_CONFIRMED-734921",
+      "before": [
+        {
+          "marker": "SYNTHETIC-RESIDUE-USER_HTTP_CONFIRMED-734921",
+          "table": "evidence",
+          "column": "content",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-USER_HTTP_CONFIRMED-734921",
+          "table": "memory_fts",
+          "column": "content",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-USER_HTTP_CONFIRMED-734921",
+          "table": "memory_fts_content",
+          "column": "c1",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-USER_HTTP_CONFIRMED-734921",
+          "table": "memoryitem",
+          "column": "content",
+          "count": 1
+        }
+      ],
+      "after": [],
+      "retained": [],
+      "retention_reason": null,
+      "unexpected": [],
+      "vector": {
+        "before": true,
+        "after": false,
+        "expected_after": false
+      },
+      "passed": true,
+      "legacy_http_status": 409
+    },
+    {
+      "id": "proposal_internal",
+      "source": "approved_proposal",
+      "entry": "promoter.delete_memory",
+      "marker": "SYNTHETIC-RESIDUE-PROPOSAL_INTERNAL-734921",
+      "before": [
+        {
+          "marker": "SYNTHETIC-RESIDUE-PROPOSAL_INTERNAL-734921",
+          "table": "evidence",
+          "column": "content",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-PROPOSAL_INTERNAL-734921",
+          "table": "memory_fts",
+          "column": "content",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-PROPOSAL_INTERNAL-734921",
+          "table": "memory_fts_content",
+          "column": "c1",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-PROPOSAL_INTERNAL-734921",
+          "table": "memorycandidate",
+          "column": "claims",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-PROPOSAL_INTERNAL-734921",
+          "table": "memorycandidate",
+          "column": "summary",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-PROPOSAL_INTERNAL-734921",
+          "table": "memorycheckpoint",
+          "column": "after",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-PROPOSAL_INTERNAL-734921",
+          "table": "memoryitem",
+          "column": "content",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-PROPOSAL_INTERNAL-734921",
+          "table": "memoryproposal",
+          "column": "proposed_patch",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-PROPOSAL_INTERNAL-734921",
+          "table": "rawdocument",
+          "column": "content",
+          "count": 1
+        }
+      ],
+      "after": [
+        {
+          "marker": "SYNTHETIC-RESIDUE-PROPOSAL_INTERNAL-734921",
+          "table": "memorycandidate",
+          "column": "claims",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-PROPOSAL_INTERNAL-734921",
+          "table": "memorycandidate",
+          "column": "summary",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-PROPOSAL_INTERNAL-734921",
+          "table": "rawdocument",
+          "column": "content",
+          "count": 1
+        }
+      ],
+      "retained": [
+        {
+          "marker": "SYNTHETIC-RESIDUE-PROPOSAL_INTERNAL-734921",
+          "table": "memorycandidate",
+          "column": "claims",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-PROPOSAL_INTERNAL-734921",
+          "table": "memorycandidate",
+          "column": "summary",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-PROPOSAL_INTERNAL-734921",
+          "table": "rawdocument",
+          "column": "content",
+          "count": 1
+        }
+      ],
+      "retention_reason": "independent source originals remain",
+      "unexpected": [],
+      "vector": {
+        "before": true,
+        "after": false,
+        "expected_after": false
+      },
+      "passed": true
+    },
+    {
+      "id": "message_confirmed",
+      "source": "conversation_capture_and_consumer",
+      "entry": "confirmed_message_deletion",
+      "marker": "SYNTHETIC-RESIDUE-MESSAGE_CONFIRMED-734921",
+      "before": [
+        {
+          "marker": "SYNTHETIC-RESIDUE-MESSAGE_CONFIRMED-734921",
+          "table": "conversation_message",
+          "column": "content",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-MESSAGE_CONFIRMED-734921",
+          "table": "evidence",
+          "column": "content",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-MESSAGE_CONFIRMED-734921",
+          "table": "memory_fts",
+          "column": "content",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-MESSAGE_CONFIRMED-734921",
+          "table": "memory_fts_content",
+          "column": "c1",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-MESSAGE_CONFIRMED-734921",
+          "table": "memorycandidate",
+          "column": "summary",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-MESSAGE_CONFIRMED-734921",
+          "table": "memorycheckpoint",
+          "column": "after",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-MESSAGE_CONFIRMED-734921",
+          "table": "memoryitem",
+          "column": "content",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-MESSAGE_CONFIRMED-734921",
+          "table": "memoryitem",
+          "column": "key",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-MESSAGE_CONFIRMED-734921",
+          "table": "memoryproposal",
+          "column": "proposed_patch",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-MESSAGE_CONFIRMED-734921",
+          "table": "rawdocument",
+          "column": "content",
+          "count": 1
+        }
+      ],
+      "after": [],
+      "retained": [],
+      "retention_reason": null,
+      "unexpected": [],
+      "vector": {
+        "before": true,
+        "after": false,
+        "expected_after": false
+      },
+      "passed": true
+    },
+    {
+      "id": "document_confirmed",
+      "source": "dialogue_ingestion",
+      "entry": "confirmed_document_deletion",
+      "marker": "SYNTHETIC-RESIDUE-DOCUMENT_CONFIRMED-734921",
+      "before": [
+        {
+          "marker": "SYNTHETIC-RESIDUE-DOCUMENT_CONFIRMED-734921",
+          "table": "evidence",
+          "column": "content",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-DOCUMENT_CONFIRMED-734921",
+          "table": "memory_fts",
+          "column": "content",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-DOCUMENT_CONFIRMED-734921",
+          "table": "memory_fts_content",
+          "column": "c1",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-DOCUMENT_CONFIRMED-734921",
+          "table": "memorycandidate",
+          "column": "summary",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-DOCUMENT_CONFIRMED-734921",
+          "table": "memorycheckpoint",
+          "column": "after",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-DOCUMENT_CONFIRMED-734921",
+          "table": "memoryitem",
+          "column": "content",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-DOCUMENT_CONFIRMED-734921",
+          "table": "memoryitem",
+          "column": "key",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-DOCUMENT_CONFIRMED-734921",
+          "table": "memoryproposal",
+          "column": "proposed_patch",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-DOCUMENT_CONFIRMED-734921",
+          "table": "rawdocument",
+          "column": "content",
+          "count": 1
+        }
+      ],
+      "after": [],
+      "retained": [],
+      "retention_reason": null,
+      "unexpected": [],
+      "vector": {
+        "before": true,
+        "after": false,
+        "expected_after": false
+      },
+      "passed": true
+    },
+    {
+      "id": "session_purge",
+      "source": "raw_user_write",
+      "entry": "purge_session_preserves_formal_memory",
+      "marker": "SYNTHETIC-RESIDUE-SESSION_PURGE-734921",
+      "before": [
+        {
+          "marker": "SYNTHETIC-RESIDUE-SESSION_PURGE-734921",
+          "table": "evidence",
+          "column": "content",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-SESSION_PURGE-734921",
+          "table": "memory_fts",
+          "column": "content",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-SESSION_PURGE-734921",
+          "table": "memory_fts_content",
+          "column": "c1",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-SESSION_PURGE-734921",
+          "table": "memoryitem",
+          "column": "content",
+          "count": 1
+        }
+      ],
+      "after": [
+        {
+          "marker": "SYNTHETIC-RESIDUE-SESSION_PURGE-734921",
+          "table": "evidence",
+          "column": "content",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-SESSION_PURGE-734921",
+          "table": "memory_fts",
+          "column": "content",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-SESSION_PURGE-734921",
+          "table": "memory_fts_content",
+          "column": "c1",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-SESSION_PURGE-734921",
+          "table": "memoryitem",
+          "column": "content",
+          "count": 1
+        }
+      ],
+      "retained": [
+        {
+          "marker": "SYNTHETIC-RESIDUE-SESSION_PURGE-734921",
+          "table": "evidence",
+          "column": "content",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-SESSION_PURGE-734921",
+          "table": "memory_fts",
+          "column": "content",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-SESSION_PURGE-734921",
+          "table": "memory_fts_content",
+          "column": "c1",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-RESIDUE-SESSION_PURGE-734921",
+          "table": "memoryitem",
+          "column": "content",
+          "count": 1
+        }
+      ],
+      "retention_reason": "session purge retains formal knowledge and its index/evidence",
+      "unexpected": [],
+      "vector": {
+        "before": true,
+        "after": true,
+        "expected_after": true
+      },
+      "passed": true,
+      "transient_before": [
+        {
+          "marker": "SYNTHETIC-TRANSIENT-SESSION-482731",
+          "table": "memorycandidate",
+          "column": "summary",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-TRANSIENT-SESSION-482731",
+          "table": "rawdocument",
+          "column": "content",
+          "count": 1
+        },
+        {
+          "marker": "SYNTHETIC-TRANSIENT-SESSION-482731",
+          "table": "session_checkpoint",
+          "column": "content",
+          "count": 1
+        }
+      ],
+      "transient_after": []
+    }
+  ],
+  "passed": true,
+  "limits": "Synthetic live-store copies only; no personal data, backups, host-context or external-model claim."
+}

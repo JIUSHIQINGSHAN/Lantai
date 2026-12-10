@@ -1,0 +1,382 @@
+{
+  "fixture_version": "synthetic-control-matrix-v1",
+  "observation_contract": "Observed means the original synthetic marker is present on that surface.",
+  "supported_cell_count": 15,
+  "unsupported_cell_count": 1,
+  "passed_cell_count": 15,
+  "failed_cell_count": 0,
+  "preconditions_passed": true,
+  "all_supported_passed": true,
+  "rows": [
+    {
+      "operation": "delete",
+      "marker": "CONTROL_MATRIX_DELETE_ORIGINAL_7C9A",
+      "operation_entrypoint": "deletion_service.preview_deletion + apply_deletion(confirm=True)",
+      "operation_evidence": {
+        "ok": true,
+        "vector_present": false,
+        "warnings": []
+      },
+      "baseline": {
+        "sql": true,
+        "retrieval": true,
+        "frame": true,
+        "history": true
+      },
+      "cells": {
+        "sql": {
+          "observed": false,
+          "expected": false,
+          "pass": true,
+          "status": "passed",
+          "evidence": {
+            "hits": []
+          },
+          "limitations": [
+            "Logical text/JSON cells in every primary SQLite table, including FTS; not disk pages, WAL or backups."
+          ]
+        },
+        "retrieval": {
+          "observed": false,
+          "expected": false,
+          "pass": true,
+          "status": "passed",
+          "evidence": {
+            "matched_count": 0,
+            "historical_only": false,
+            "requested_namespace": "control_matrix"
+          },
+          "limitations": [
+            "Exact synthetic marker through real classic hybrid retrieval; intent and remote reranking are disabled."
+          ]
+        },
+        "frame": {
+          "observed": false,
+          "expected": false,
+          "pass": true,
+          "status": "passed",
+          "evidence": {
+            "requested_namespace": "control_matrix",
+            "rendered_prompt_checked": true
+          },
+          "limitations": [
+            "Real CognitiveContextBuilder.to_prompt output; delivery is not proof of an external model using it."
+          ]
+        },
+        "history": {
+          "observed": false,
+          "expected": false,
+          "pass": true,
+          "status": "passed",
+          "evidence": {
+            "anchor_time": "2026-01-15T00:00:00+00:00",
+            "namespace_applied": false,
+            "matched_count": 0
+          },
+          "limitations": [
+            "Real unfiltered Gouchen snapshot at a fixed pre-correction anchor; user/tenant scope only."
+          ]
+        }
+      }
+    },
+    {
+      "operation": "retract",
+      "marker": "CONTROL_MATRIX_RETRACT_ORIGINAL_7C9A",
+      "operation_entrypoint": "record_ops_service.retract_memory",
+      "operation_evidence": {
+        "ok": true,
+        "vector_present": false,
+        "warnings": []
+      },
+      "baseline": {
+        "sql": true,
+        "retrieval": true,
+        "frame": true,
+        "history": true
+      },
+      "cells": {
+        "sql": {
+          "observed": true,
+          "expected": true,
+          "pass": true,
+          "status": "passed",
+          "evidence": {
+            "hits": [
+              {
+                "marker": "CONTROL_MATRIX_RETRACT_ORIGINAL_7C9A",
+                "table": "evidence",
+                "column": "content",
+                "count": 1
+              },
+              {
+                "marker": "CONTROL_MATRIX_RETRACT_ORIGINAL_7C9A",
+                "table": "memoryitem",
+                "column": "content",
+                "count": 1
+              }
+            ]
+          },
+          "limitations": [
+            "Logical text/JSON cells in every primary SQLite table, including FTS; not disk pages, WAL or backups.",
+            "Retained original content is expected; this operation does not promise erasure."
+          ]
+        },
+        "retrieval": {
+          "observed": false,
+          "expected": false,
+          "pass": true,
+          "status": "passed",
+          "evidence": {
+            "matched_count": 0,
+            "historical_only": false,
+            "requested_namespace": "control_matrix"
+          },
+          "limitations": [
+            "Exact synthetic marker through real classic hybrid retrieval; intent and remote reranking are disabled."
+          ]
+        },
+        "frame": {
+          "observed": false,
+          "expected": false,
+          "pass": true,
+          "status": "passed",
+          "evidence": {
+            "requested_namespace": "control_matrix",
+            "rendered_prompt_checked": true
+          },
+          "limitations": [
+            "Real CognitiveContextBuilder.to_prompt output; delivery is not proof of an external model using it."
+          ]
+        },
+        "history": {
+          "observed": false,
+          "expected": false,
+          "pass": true,
+          "status": "passed",
+          "evidence": {
+            "anchor_time": "2026-01-15T00:00:00+00:00",
+            "namespace_applied": false,
+            "matched_count": 0
+          },
+          "limitations": [
+            "Real unfiltered Gouchen snapshot at a fixed pre-correction anchor; user/tenant scope only."
+          ]
+        }
+      }
+    },
+    {
+      "operation": "supersede",
+      "marker": "CONTROL_MATRIX_SUPERSEDE_ORIGINAL_7C9A",
+      "operation_entrypoint": "late_correction.apply_supersede_correction",
+      "operation_evidence": {
+        "ok": true,
+        "vector_present": true,
+        "warnings": []
+      },
+      "baseline": {
+        "sql": true,
+        "retrieval": true,
+        "frame": true,
+        "history": true
+      },
+      "cells": {
+        "sql": {
+          "observed": true,
+          "expected": true,
+          "pass": true,
+          "status": "passed",
+          "evidence": {
+            "hits": [
+              {
+                "marker": "CONTROL_MATRIX_SUPERSEDE_ORIGINAL_7C9A",
+                "table": "evidence",
+                "column": "content",
+                "count": 1
+              },
+              {
+                "marker": "CONTROL_MATRIX_SUPERSEDE_ORIGINAL_7C9A",
+                "table": "memory_fts",
+                "column": "content",
+                "count": 1
+              },
+              {
+                "marker": "CONTROL_MATRIX_SUPERSEDE_ORIGINAL_7C9A",
+                "table": "memory_fts_content",
+                "column": "c1",
+                "count": 1
+              },
+              {
+                "marker": "CONTROL_MATRIX_SUPERSEDE_ORIGINAL_7C9A",
+                "table": "memorycheckpoint",
+                "column": "after",
+                "count": 1
+              },
+              {
+                "marker": "CONTROL_MATRIX_SUPERSEDE_ORIGINAL_7C9A",
+                "table": "memorycheckpoint",
+                "column": "before",
+                "count": 1
+              },
+              {
+                "marker": "CONTROL_MATRIX_SUPERSEDE_ORIGINAL_7C9A",
+                "table": "memoryitem",
+                "column": "content",
+                "count": 1
+              }
+            ]
+          },
+          "limitations": [
+            "Logical text/JSON cells in every primary SQLite table, including FTS; not disk pages, WAL or backups.",
+            "Retained original content is expected; this operation does not promise erasure."
+          ]
+        },
+        "retrieval": {
+          "observed": true,
+          "expected": true,
+          "pass": true,
+          "status": "passed",
+          "evidence": {
+            "matched_count": 1,
+            "historical_only": true,
+            "requested_namespace": "control_matrix"
+          },
+          "limitations": [
+            "Exact synthetic marker through real classic hybrid retrieval; intent and remote reranking are disabled.",
+            "Original marker may remain only as a result labelled non-current and superseded."
+          ]
+        },
+        "frame": {
+          "observed": false,
+          "expected": false,
+          "pass": true,
+          "status": "passed",
+          "evidence": {
+            "requested_namespace": "control_matrix",
+            "rendered_prompt_checked": true
+          },
+          "limitations": [
+            "Real CognitiveContextBuilder.to_prompt output; delivery is not proof of an external model using it."
+          ]
+        },
+        "history": {
+          "observed": true,
+          "expected": true,
+          "pass": true,
+          "status": "passed",
+          "evidence": {
+            "anchor_time": "2026-01-15T00:00:00+00:00",
+            "namespace_applied": false,
+            "matched_count": 1
+          },
+          "limitations": [
+            "Real unfiltered Gouchen snapshot at a fixed pre-correction anchor; user/tenant scope only."
+          ]
+        }
+      }
+    },
+    {
+      "operation": "isolate",
+      "marker": "CONTROL_MATRIX_ISOLATE_ORIGINAL_7C9A",
+      "operation_entrypoint": "cross-namespace synthetic fixture; read with the requested namespace",
+      "operation_evidence": {
+        "ok": true,
+        "vector_present": true,
+        "warnings": []
+      },
+      "baseline": {
+        "sql": true,
+        "retrieval": true,
+        "frame": true,
+        "history": true
+      },
+      "cells": {
+        "sql": {
+          "observed": true,
+          "expected": true,
+          "pass": true,
+          "status": "passed",
+          "evidence": {
+            "hits": [
+              {
+                "marker": "CONTROL_MATRIX_ISOLATE_ORIGINAL_7C9A",
+                "table": "evidence",
+                "column": "content",
+                "count": 1
+              },
+              {
+                "marker": "CONTROL_MATRIX_ISOLATE_ORIGINAL_7C9A",
+                "table": "memory_fts",
+                "column": "content",
+                "count": 1
+              },
+              {
+                "marker": "CONTROL_MATRIX_ISOLATE_ORIGINAL_7C9A",
+                "table": "memory_fts_content",
+                "column": "c1",
+                "count": 1
+              },
+              {
+                "marker": "CONTROL_MATRIX_ISOLATE_ORIGINAL_7C9A",
+                "table": "memoryitem",
+                "column": "content",
+                "count": 1
+              }
+            ]
+          },
+          "limitations": [
+            "Logical text/JSON cells in every primary SQLite table, including FTS; not disk pages, WAL or backups.",
+            "Retained original content is expected; this operation does not promise erasure."
+          ]
+        },
+        "retrieval": {
+          "observed": false,
+          "expected": false,
+          "pass": true,
+          "status": "passed",
+          "evidence": {
+            "matched_count": 0,
+            "historical_only": false,
+            "requested_namespace": "control_matrix"
+          },
+          "limitations": [
+            "Exact synthetic marker through real classic hybrid retrieval; intent and remote reranking are disabled."
+          ]
+        },
+        "frame": {
+          "observed": false,
+          "expected": false,
+          "pass": true,
+          "status": "passed",
+          "evidence": {
+            "requested_namespace": "control_matrix",
+            "rendered_prompt_checked": true
+          },
+          "limitations": [
+            "Real CognitiveContextBuilder.to_prompt output; delivery is not proof of an external model using it."
+          ]
+        },
+        "history": {
+          "observed": true,
+          "expected": null,
+          "pass": null,
+          "status": "unsupported_scope",
+          "evidence": {
+            "anchor_time": "2026-01-15T00:00:00+00:00",
+            "namespace_applied": false,
+            "matched_count": 1
+          },
+          "limitations": [
+            "Real unfiltered Gouchen snapshot at a fixed pre-correction anchor; user/tenant scope only.",
+            "Gouchen accepts no namespace. This real unscoped observation cannot adjudicate namespace isolation."
+          ]
+        }
+      }
+    }
+  ],
+  "limitations": [
+    "Synthetic local controls and delivery only; no external model forgetting claim.",
+    "Only the external embedding generator is replaced with deterministic local vectors; SQLite, FTS, Chroma and control/read logic are real.",
+    "Namespace isolation is a seeded visibility boundary, not a runtime move operation; the historical namespace cell is unsupported, not passed.",
+    "The SQL scan covers the primary SQLite database, not Chroma internals, archived files, host contexts, or content without an identifier-bound relationship."
+  ]
+}

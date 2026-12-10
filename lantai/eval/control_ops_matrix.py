@@ -45,7 +45,9 @@ def _synthetic_environment(root: Path):
     url = URL.create("sqlite", database=str(root / "control-ops.sqlite"))
     engine = create_engine(url, connect_args={"check_same_thread": False})
     try:
-        SQLModel.metadata.create_all(engine)
+        with engine.begin() as connection:
+            connection.exec_driver_sql("BEGIN")
+            SQLModel.metadata.create_all(connection)
         with engine.connect() as connection:
             if not init_fts(connection.connection.driver_connection):
                 raise RuntimeError("the control matrix requires real SQLite FTS")
@@ -360,6 +362,7 @@ def run_control_matrix(data_dir: Path) -> dict:
 
 
 def main() -> int:
+    """Write the measured matrix and fail when a supported observation differs."""
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)

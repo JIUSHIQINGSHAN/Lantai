@@ -61,8 +61,9 @@ checking that SQL and the audit had already committed before raising.
 
 ## Evidence
 
-The frozen interpreter is
-`D:/AI_Cache/lantai-development/env-suggestions-codex-20261211/Scripts/python.exe`.
+The frozen interpreter uses Python 3.14.7 with the repository's locked
+development dependencies, including Chroma 1.5.9. Its machine-specific path is
+recorded only in the ignored execution logs.
 All pytest commands ran through the root task's isolated settings wrapper, with
 fake credentials, a task-specific ASCII temporary directory and no model calls.
 Logs record the command, project, interpreter, temporary directory and HEAD;
