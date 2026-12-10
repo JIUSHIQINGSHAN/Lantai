@@ -102,7 +102,33 @@ def render_report(result: dict) -> str:
         "> 注：陈旧/残留/词中错字/改写类指标为诚实测量，可能暴露检索层真实缺口，"
         "修复遵循「宁 miss 不脏写」由人工闸门裁决，不自动改写。"
     )
+    if "repeat_summary" in result:
+        lines += [
+            "",
+            "重复评测（各次独立种子清理）：",
+            json.dumps(result["repeat_summary"], ensure_ascii=False, indent=2),
+        ]
+        for index, run in enumerate(result.get("repeat_runs", []), start=1):
+            lines += [
+                "",
+                f"### 第 {index} 次评测",
+                "",
+                "```json",
+                json.dumps(run, ensure_ascii=False, indent=2),
+                "```",
+            ]
     return "\n".join(lines)
+
+
+def render_json(result: dict) -> str:
+    output = result["metrics"]
+    if "repeat_runs" in result:
+        output = {
+            **output,
+            "repeat_runs": result["repeat_runs"],
+            "repeat_summary": result["repeat_summary"],
+        }
+    return json.dumps(output, ensure_ascii=False, indent=2)
 
 
 def main() -> int:
@@ -149,12 +175,15 @@ def main() -> int:
             repeats=args.repeats,
         )
         ok, actual = check_gates(result)
-        print(render_report(result))
-        print("\n## 门禁判定（FTS 兜底最严格基准）")
-        for k, v in actual.items():
-            mark = "PASS" if v == GATES[k] else "FAIL"
-            print(f"- [{mark}] {k} = {v}（门槛 {GATES[k]}）")
-        print("\n门禁结果: " + ("PASS" if ok else "FAIL"))
+        if args.json and args.repeats > 1:
+            print(render_json(result))
+        else:
+            print(render_report(result))
+            print("\n## 门禁判定（FTS 兜底最严格基准）")
+            for k, v in actual.items():
+                mark = "PASS" if v == GATES[k] else "FAIL"
+                print(f"- [{mark}] {k} = {v}（门槛 {GATES[k]}）")
+            print("\n门禁结果: " + ("PASS" if ok else "FAIL"))
         return 0 if ok else 1
 
     search = _make_search(args.intent, args.top_k)
@@ -178,14 +207,10 @@ def main() -> int:
         }
 
     if args.json:
-        print(json.dumps(result["metrics"], ensure_ascii=False, indent=2))
+        print(render_json(result))
         return 0
 
     report = render_report(result)
-    if "repeat_summary" in result:
-        report += "\n\n重复评测（各次独立种子清理）：\n" + json.dumps(
-            result["repeat_summary"], ensure_ascii=False, indent=2
-        )
     out_dir = Path(args.out) if args.out else _DEFAULT_OUT
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"{datetime.now().astimezone().date().isoformat()}.md"
