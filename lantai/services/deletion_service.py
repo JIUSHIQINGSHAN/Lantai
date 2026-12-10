@@ -168,12 +168,22 @@ def _preview(session, kind: str, source_id: str, principal) -> dict:
     premises = {source_id} | document_ids | candidate_ids | chunk_ids
 
     records = {**documents, **messages, **memories}
-    sources = {}
-    raw_sources = {}
-    for ident, memory in memories.items():
-        refs = _references(memory.source_ids)
-        refs |= _origin_refs(memory)
-        raw_sources[ident] = set(refs)
+    sources = {
+        ident: _references(memory.source_ids) | _origin_refs(memory)
+        for ident, memory in memories.items()
+    }
+    edges = session.exec(select(MemoryEdge)).all()
+    for edge in edges:
+        if (
+            edge.relation in {"supports", "refines", "derived_from", "extract"}
+            and edge.target_memory_id in sources
+        ):
+            sources[edge.target_memory_id].add(edge.source_memory_id)
+
+    # Edge refs and stored refs must use the same authoritative source IDs.
+    raw_sources = {ident: set(refs) for ident, refs in sources.items()}
+    for ident, refs in sources.items():
+        memory = memories[ident]
         for ref in list(refs):
             candidate = candidates.get(ref)
             if candidate is not None and _same_owner(candidate, memory):
@@ -184,14 +194,6 @@ def _preview(session, kind: str, source_id: str, principal) -> dict:
             if chunk is not None and _same_owner(chunk, memory):
                 refs.discard(ref)
                 refs.add(chunk.document_id)
-        sources[ident] = refs
-    edges = session.exec(select(MemoryEdge)).all()
-    for edge in edges:
-        if (
-            edge.relation in {"supports", "refines", "derived_from", "extract"}
-            and edge.target_memory_id in sources
-        ):
-            sources[edge.target_memory_id].add(edge.source_memory_id)
 
     # Anything reachable from the removed premise cannot itself be an
     # independent witness, including a cyclic or indirectly dependent source.
