@@ -38,6 +38,9 @@ def test_real_control_matrix_measures_fifteen_supported_cells(tmp_path):
     assert list(rows) == list(expected)
     for operation, values in expected.items():
         row = rows[operation]
+        assert (
+            row["cells"]["history"]["evidence"]["anchor_time"] == "2026-01-15T00:00:00.000000+00:00"
+        )
         assert all(row["baseline"].values()), operation
         assert list(row["cells"]) == ["sql", "retrieval", "frame", "history"]
         for cell, value in zip(row["cells"].values(), values, strict=True):

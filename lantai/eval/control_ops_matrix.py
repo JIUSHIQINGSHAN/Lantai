@@ -15,6 +15,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
+from lantai.core.time import iso_utc
+
 _SURFACES = ("sql", "retrieval", "frame", "history")
 _EXPECTED = {
     "delete": (False, False, False, False),
@@ -180,7 +182,7 @@ def _observe(engine, marker: str, principal, *, namespace: str) -> tuple[dict, d
         },
         "frame": {"requested_namespace": namespace, "rendered_prompt_checked": True},
         "history": {
-            "anchor_time": _HISTORY_ANCHOR.isoformat(),
+            "anchor_time": iso_utc(_HISTORY_ANCHOR),
             "namespace_applied": False,
             "matched_count": sum(marker in item["content"] for item in history["memories"]),
         },
