@@ -454,6 +454,15 @@ def apply_deletion(
                 session.add(item)
                 retracted.append(ident)
         root = session.get(_KINDS[kind], source_id)
+        if kind != "memory":
+            audit_event(
+                session,
+                memory_id=source_id,
+                action="delete",
+                actor=principal.user_id or "",
+                reason=f"confirmed_source_deletion:{kind}",
+                content=root.content,
+            )
         if kind == "memory":
             audit_event(
                 session,
