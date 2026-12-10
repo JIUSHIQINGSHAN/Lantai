@@ -41,7 +41,7 @@
 
 ## 验证证据
 
-使用解释器 `D:/AI_Cache/lantai-development/env-suggestions-codex-20261211/Scripts/python.exe`，
+使用按项目锁文件准备的独立冻结解释器，
 从收口根目录经 `.scratch/suggestions-closeout/run_checks.py --project <独立工作树>`
 执行。每份日志均记录基点、完整命令和合成数据目录；日志位于收口工作树的
 `.scratch/suggestions-closeout/evidence/`。
