@@ -1044,36 +1044,36 @@ def delete_memory(memory_id: str, principal=None) -> dict:
     形状不能动），403 语义在路由边界由 `_ok_or_raise` 翻译（同 `rollback`）。
     """
     with db.get_session() as s:
-        s.connection().exec_driver_sql("BEGIN IMMEDIATE")
-        mem = s.get(MemoryItem, memory_id)
-        if not mem:
-            return {"ok": False, "reason": "memory missing"}
-        if principal is not None:
-            from fastapi import HTTPException
-
-            from lantai.core.acl import ensure_can_delete
-
-            try:
-                ensure_can_delete(
-                    principal,
-                    resource_user_id=mem.user_id,
-                    resource_tenant_id=mem.tenant_id,
-                    lane=mem.lane,
-                )
-            except HTTPException as exc:
-                return {"ok": False, "reason": f"forbidden: {exc.detail}"}
-        # 完璧级联（X-01）：事实与记忆同一事务删除；任何一步失败整体回滚，记忆不删
-        from lantai.services.record_ops_service import (
-            audit_event,
-            purge_facts_for_memory,
-            sync_vector_delete,
-        )
-        from lantai.storage.memory_copies import (
-            invalidate_deleted_source_proposal,
-            memory_copy_rows,
-        )
-
         try:
+            s.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            mem = s.get(MemoryItem, memory_id)
+            if not mem:
+                return {"ok": False, "reason": "memory missing"}
+            if principal is not None:
+                from fastapi import HTTPException
+
+                from lantai.core.acl import ensure_can_delete
+
+                try:
+                    ensure_can_delete(
+                        principal,
+                        resource_user_id=mem.user_id,
+                        resource_tenant_id=mem.tenant_id,
+                        lane=mem.lane,
+                    )
+                except HTTPException as exc:
+                    return {"ok": False, "reason": f"forbidden: {exc.detail}"}
+            # 完璧级联（X-01）：事实与记忆同一事务删除；任何一步失败整体回滚，记忆不删
+            from lantai.services.record_ops_service import (
+                audit_event,
+                purge_facts_for_memory,
+                sync_vector_delete,
+            )
+            from lantai.storage.memory_copies import (
+                invalidate_deleted_source_proposal,
+                memory_copy_rows,
+            )
+
             copies = memory_copy_rows(s, {memory_id})
             for row in [*copies["evidence"], *copies["proposal"]]:
                 if not row.user_id or any(
@@ -1124,10 +1124,10 @@ def delete_memory(memory_id: str, principal=None) -> dict:
             return {"ok": False, "reason": f"cascade delete failed, rolled back: {exc}"}
     # 向量库在 SQL 提交成功后再删：SQL 回滚时向量仍在，三处保持一致
     vector_removed = sync_vector_delete(memory_id)
+    if vector_removed:
+        return {"ok": True}
     return {
         "ok": True,
-        "vector_cleanup_pending": [] if vector_removed else [memory_id],
-        "warnings": []
-        if vector_removed
-        else ["vector cleanup incomplete; SQL status remains authoritative"],
+        "vector_cleanup_pending": [memory_id],
+        "warnings": ["vector cleanup incomplete; SQL status remains authoritative"],
     }

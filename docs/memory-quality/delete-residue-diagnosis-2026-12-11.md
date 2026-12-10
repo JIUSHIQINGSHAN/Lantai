@@ -100,3 +100,35 @@ does not prove secure erasure of SQLite free pages, binary fields, backups,
 external host conversations, unlinked historical copies or model behavior.
 The scenario runner and control-operation matrix are separate integration work;
 this report does not claim their acceptance before their own recorded checks.
+
+## Internal success receipt compatibility
+
+The integrated deletion family recorded 266 passes and three failures. All three
+stopped at existing exact assertions on the internal success receipt: the new
+cleanup fields were emitted even when vector deletion succeeded. A separate
+three-test replay reproduced this failure without changing those assertions.
+
+Normal internal success keeps the established `{"ok": true}` receipt. Only an
+actual postcommit vector failure adds the pending identifiers and warning. This
+preserves failure visibility without changing the normal success contract. The
+confirmed source-deletion receipt remains governed by its separate contract.
+
+Independent review also identified two failure-boundary gaps. The new write lock
+was acquired before the internal exception-to-receipt handler, and the maintained
+internal document cascade discarded pending cleanup fields returned by each
+memory deletion. A real second SQLite writer reproduced the lock exception;
+two actual document cascades reproduced the dropped fields, including a later
+SQL-trigger failure after an earlier memory had already committed.
+
+Lock acquisition now shares the existing rollback/failure-receipt boundary.
+Document cascade receipts aggregate pending identifiers and warnings on both
+success and later-failure returns. The legacy document service retains its
+existing separate transaction boundaries; this change does not claim to make
+that compatibility path atomic across every memory.
+
+The original three exact success assertions passed unchanged in the 56-case
+compatibility run. The review-contract run first recorded three intended
+failures, then the combined deletion/cascade family passed all 59 tests after
+the fixes. Logs: `delete-return-contract-{red,green}.txt` and
+`delete-review-contracts-{red,green}.txt`. These are focused regressions, not a
+completed full-suite result.

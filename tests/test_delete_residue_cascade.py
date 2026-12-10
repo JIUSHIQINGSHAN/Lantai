@@ -426,3 +426,107 @@ def test_postcommit_vector_failure_returns_pending_cleanup(param_env, monkeypatc
     assert result["vector_cleanup_pending"] == ["synthetic-memory"]
     assert result["warnings"]
     assert scan_residue(engine, [_MARKER]) == []
+
+
+def test_internal_delete_lock_timeout_returns_failure_then_can_retry(tmp_path, monkeypatch):
+    from sqlmodel import Session, SQLModel, create_engine
+
+    from lantai.evolution.promoter import delete_memory
+    from lantai.storage import db
+    from lantai.storage.fts import fts_has_row, init_fts
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'synthetic-lock.sqlite'}", connect_args={"timeout": 0.01}
+    )
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("BEGIN")
+            SQLModel.metadata.create_all(connection)
+        with engine.connect() as connection:
+            init_fts(connection.connection.driver_connection)
+
+        def factory():
+            return Session(engine)
+
+        _seed_memory(factory)
+        with monkeypatch.context() as patcher:
+            patcher.setattr(db, "get_session", factory)
+            with engine.connect() as writer:
+                writer.exec_driver_sql("BEGIN IMMEDIATE")
+                result = delete_memory("synthetic-memory", principal=_OWNER)
+                assert result["ok"] is False
+                assert "locked" in result["reason"] and "rolled back" in result["reason"]
+                writer.rollback()
+            with factory() as session:
+                assert session.get(MemoryItem, "synthetic-memory").content == _MARKER
+                assert fts_has_row(session, "synthetic-memory")
+                assert session.exec(select(MemoryAuditEvent)).all() == []
+            assert delete_memory("synthetic-memory", principal=_OWNER) == {"ok": True}
+            assert scan_residue(engine, [_MARKER]) == []
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("later_failure", [False, True])
+def test_internal_document_cascade_preserves_pending_vector_cleanup(
+    param_env, monkeypatch, later_failure
+):
+    from lantai.models.tables import MemoryEdge, RawDocument
+    from lantai.retrieval import hybrid
+    from lantai.services.source_service import delete_document
+
+    factory, engine = param_env
+    memory_ids = ["synthetic-memory-a", "synthetic-memory-z"]
+    for memory_id in memory_ids:
+        _seed_memory(factory, memory_id=memory_id)
+    with factory() as session:
+        session.add(
+            RawDocument(
+                id="doc_synthetic",
+                user_id=_OWNER.user_id,
+                source_type="synthetic",
+                source_id="synthetic",
+                url="",
+                title="Synthetic document",
+                content="synthetic document source",
+                content_hash="synthetic-hash",
+            )
+        )
+        for memory_id in memory_ids:
+            session.add(
+                MemoryEdge(
+                    id=f"synthetic-edge-{memory_id}",
+                    source_memory_id="doc_synthetic",
+                    target_memory_id=memory_id,
+                    relation="extract",
+                    user_id=_OWNER.user_id,
+                )
+            )
+        session.commit()
+    if later_failure:
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE TRIGGER reject_later_memory BEFORE DELETE ON memoryitem "
+                "WHEN OLD.id = 'synthetic-memory-z' "
+                "BEGIN SELECT RAISE(ABORT, 'synthetic later deletion failure'); END"
+            )
+
+    class UnavailableVectorStore:
+        def delete(self, identifiers):
+            raise OSError("synthetic vector storage unavailable")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(hybrid, "get_vector_store", lambda: UnavailableVectorStore())
+        result = delete_document("doc_synthetic", principal=_OWNER)
+
+    expected_deleted = memory_ids[:1] if later_failure else memory_ids
+    assert result["ok"] is (not later_failure)
+    assert result["deleted_memories"] == len(expected_deleted)
+    assert result["vector_cleanup_pending"] == expected_deleted
+    assert result["warnings"]
+    with factory() as session:
+        assert session.get(RawDocument, "doc_synthetic") is None
+        for memory_id in expected_deleted:
+            assert session.get(MemoryItem, memory_id) is None
+        if later_failure:
+            assert session.get(MemoryItem, memory_ids[-1]).content == _MARKER

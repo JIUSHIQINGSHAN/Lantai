@@ -207,6 +207,7 @@ def delete_document(document_id: str, principal=None) -> dict:
 
         # 5. 删除「没有别的 doc 来源」的目标记忆
         deleted_mems = 0
+        cleanup_details: dict[str, list[str]] = {}
         for mem_id in sorted(mem_ids_to_check):
             remaining_edges = s.exec(
                 select(MemoryEdge).where(MemoryEdge.target_memory_id == mem_id)
@@ -216,6 +217,9 @@ def delete_document(document_id: str, principal=None) -> dict:
             ]
             if not doc_sources:
                 out = delete_memory(mem_id, principal=principal)
+                for key in ("vector_cleanup_pending", "warnings"):
+                    if out.get(key):
+                        cleanup_details.setdefault(key, []).extend(out[key])
                 if out.get("ok"):
                     deleted_mems += 1
                 elif "missing" not in str(out.get("reason", "")):
@@ -225,10 +229,12 @@ def delete_document(document_id: str, principal=None) -> dict:
                         "reason": out.get("reason"),
                         "deleted_document_id": document_id,
                         "deleted_memories": deleted_mems,
+                        **cleanup_details,
                     }
 
         return {
             "ok": True,
             "deleted_document_id": document_id,
             "deleted_memories": deleted_mems,
+            **cleanup_details,
         }
