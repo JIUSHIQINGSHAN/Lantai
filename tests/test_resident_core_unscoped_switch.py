@@ -75,3 +75,40 @@ def test_enabled_with_namespace_still_owns_slot(param_env, monkeypatch):
     monkeypatch.setattr(settings, "CORE_PROFILE_NAMESPACE", "synthetic")
     hook = _load_hook("resident_scoped_hook")
     assert _CORE_TEXT not in hook._build_resident_persona()
+
+
+@pytest.mark.parametrize("namespace", ["", "   "])
+@pytest.mark.parametrize("variant", ["valid", "tampered", "other-tenant", "ownerless", "malformed"])
+def test_unscoped_switch_restores_only_plain_blocks(param_env, monkeypatch, namespace, variant):
+    """A missing sealed namespace must not open an unverified sealed read path."""
+    from sqlmodel import select
+
+    from lantai.cognition.shishi import ShishiEngine
+    from lantai.core.acl import Principal
+    from lantai.models.tables import CoreMemoryBlock
+
+    factory, _ = param_env
+    _seed_plain_core_block(factory)
+    sealed_text = "合成封存块必须经过明确命名空间与验真。"
+    with factory() as session:
+        ShishiEngine(session, principal=Principal(user_id="default")).seal_core_memory(
+            "identity", sealed_text, namespace="default"
+        )
+        row = session.exec(select(CoreMemoryBlock).where(CoreMemoryBlock.block == "identity")).one()
+        if variant == "tampered":
+            row.content += "合成篡改"
+        elif variant == "other-tenant":
+            row.tenant_id = "synthetic-other-tenant"
+        elif variant == "ownerless":
+            row.user_id = None
+        elif variant == "malformed":
+            row.agent_id = "broken:sealed"
+        session.add(row)
+        session.commit()
+    monkeypatch.setattr(settings, "CORE_PROFILE_INJECTION_ENABLED", True)
+    monkeypatch.setattr(settings, "CORE_PROFILE_NAMESPACE", namespace)
+    monkeypatch.setattr(settings, "LANTAI_HOOK_USER_ID", "")
+    frame = _load_hook("resident_unscoped_seal_hook").build_context("你好")
+    assert _CORE_TEXT in frame.get("context", "")
+    assert sealed_text not in frame.get("context", "")
+    assert "core_profile_receipt" not in frame

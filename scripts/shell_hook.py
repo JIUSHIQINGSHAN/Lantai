@@ -322,6 +322,13 @@ def _build_resident_persona() -> str:
         if blocks:
             lines = ["=== 【核心记忆 (Core Memory)】 ==="]
             for b in blocks:
+                # The unscoped fallback restores plain blocks only. Seal markers,
+                # including malformed ones, require the verified scoped reader.
+                seal_metadata = str(b.get("agent_id") or "")
+                if settings.CORE_PROFILE_INJECTION_ENABLED and (
+                    "sha256=" in seal_metadata or ":sealed" in seal_metadata
+                ):
+                    continue
                 blk_name = (b.get("block") or "").upper()
                 blk_content = (b.get("content") or "").strip()
                 if blk_content:
