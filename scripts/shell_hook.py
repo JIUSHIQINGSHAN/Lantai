@@ -307,7 +307,10 @@ def _build_resident_persona() -> str:
 
     # Enabled sealed-core delivery owns this slot exclusively. The legacy reader
     # cannot bypass its namespace, integrity or complete-slot budget checks.
-    if settings.CORE_PROFILE_INJECTION_ENABLED:
+    # 巡检 2026-12-11：「生效」= 开关 + 命名空间（ADR-0110；与 _load_resident_context、
+    # load_core_profile 同口径）。只开开关不配命名空间时封存路径不送任何块，
+    # 这里若照样让出，普通 CoreMemoryBlock 也被静默摘掉、连回执都没有。
+    if _sealed_core_active():
         return "\n\n".join(sections)
 
     # 3. 核心记忆块 (CoreMemoryBlock)
@@ -366,11 +369,18 @@ def _hook_principal():
     )
 
 
+def _sealed_core_active() -> bool:
+    """封存核心常驻是否真正生效：开关打开且配置了非空命名空间（ADR-0110）。"""
+    return bool(
+        settings.CORE_PROFILE_INJECTION_ENABLED and (settings.CORE_PROFILE_NAMESPACE or "").strip()
+    )
+
+
 def _load_resident_context() -> tuple[str, dict | None]:
     """Load the same verified resident slot for normal and fallback delivery."""
     resident_persona = _build_resident_persona()
     core_receipt = None
-    if settings.CORE_PROFILE_INJECTION_ENABLED and settings.CORE_PROFILE_NAMESPACE.strip():
+    if _sealed_core_active():
         from lantai.cognition.context import load_core_profile, render_core_slot
 
         with db.get_session() as session:
