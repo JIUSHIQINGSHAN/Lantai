@@ -24,6 +24,7 @@ import ast
 import json
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -199,6 +200,56 @@ def test_lantai_has_no_module_scope_process_global_writes():
     assert hits == [], "生产模块在 import 期改写进程全局：\n" + "\n".join(hits)
 
 
+def _console_script_dirs() -> list[Path]:
+    """当前解释器安装 console script 的目录，按可信度排序、去重。
+
+    `sysconfig.get_path("scripts")` 是安装器真正写脚本的位置：venv 下它和
+    `sys.executable` 同目录（Windows `Scripts`、POSIX `bin`），但 Windows 全局
+    解释器（如 `setup-python` 装的 `...\\x64\\python.exe`）的脚本在 `x64\\Scripts`，
+    只看 `sys.executable` 所在目录会误报「入口脚本缺失」。`sys.executable` 目录保留
+    作兜底，兼容 scripts 方案取不到的嵌入式解释器。
+    """
+    dirs: list[Path] = []
+    scripts = sysconfig.get_path("scripts")
+    for raw in (scripts, str(Path(sys.executable).parent)):
+        if raw and Path(raw) not in dirs:
+            dirs.append(Path(raw))
+    return dirs
+
+
+def _find_console_script(name: str) -> Path | None:
+    for d in _console_script_dirs():
+        for p in (d / f"{name}.exe", d / name):
+            if p.is_file():
+                return p
+    return None
+
+
+def test_console_script_lookup_uses_install_scripts_dir(tmp_path, monkeypatch):
+    """Windows 全局解释器布局：python.exe 在 x64，console script 在 x64\\Scripts。"""
+    interp_dir = tmp_path / "x64"
+    scripts_dir = interp_dir / "Scripts"
+    scripts_dir.mkdir(parents=True)
+    (interp_dir / "python.exe").write_bytes(b"")
+    (scripts_dir / "lantai-mcp.exe").write_bytes(b"")
+    monkeypatch.setattr(sys, "executable", str(interp_dir / "python.exe"))
+    monkeypatch.setattr(
+        sysconfig, "get_path", lambda key, *a, **k: str(scripts_dir) if key == "scripts" else None
+    )
+    assert _find_console_script("lantai-mcp") == scripts_dir / "lantai-mcp.exe"
+
+
+def test_console_script_lookup_falls_back_to_interpreter_dir(tmp_path, monkeypatch):
+    """对照：venv 布局（脚本与解释器同目录）以及 scripts 取不到时仍找得到。"""
+    bindir = tmp_path / "venv" / "bin"
+    bindir.mkdir(parents=True)
+    (bindir / "python").write_bytes(b"")
+    (bindir / "lantai-mcp").write_bytes(b"")
+    monkeypatch.setattr(sys, "executable", str(bindir / "python"))
+    monkeypatch.setattr(sysconfig, "get_path", lambda key, *a, **k: None)
+    assert _find_console_script("lantai-mcp") == bindir / "lantai-mcp"
+
+
 def test_installed_mcp_entrypoint_speaks_utf8_from_foreign_cwd(tmp_path):
     """发布产物的真入口（console script `lantai-mcp`）必须在任意 cwd 下讲 UTF-8。
 
@@ -208,10 +259,10 @@ def test_installed_mcp_entrypoint_speaks_utf8_from_foreign_cwd(tmp_path):
     """
     import os
 
-    bindir = Path(sys.executable).parent
-    exe = next((p for p in (bindir / "lantai-mcp.exe", bindir / "lantai-mcp") if p.is_file()), None)
+    exe = _find_console_script("lantai-mcp")
     assert exe is not None, (
-        f"发布入口脚本缺失（{bindir} 下没有 lantai-mcp）：安装态没注册 console script"
+        f"发布入口脚本缺失（{', '.join(map(str, _console_script_dirs()))} 下都没有 lantai-mcp）"
+        "：安装态没注册 console script"
     )
 
     home = tmp_path / "home"
