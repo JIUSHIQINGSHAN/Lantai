@@ -317,7 +317,10 @@ def _build_resident_persona() -> str:
     try:
         from lantai.services.memory_service import get_core_memory
 
-        cm = get_core_memory()
+        # 票 90 同口径：配了 LANTAI_HOOK_USER_ID 就按该属主读核心块，与封存路径
+        # （_load_resident_context）和检索、写入用同一个 _hook_principal。
+        # 没配时 principal=None，get_core_memory 照旧收敛到 default，行为不变。
+        cm = get_core_memory(principal=_hook_principal())
         blocks = cm.get("blocks") or []
         if blocks:
             lines = ["=== 【核心记忆 (Core Memory)】 ==="]
